@@ -370,7 +370,7 @@ class ExportService : Service() {
         val offsets = clips.map { java.time.Duration.between(tripStart, it.start).toMillis() }
         val pieces = Compositions.timePieces(durations, offsets, request.firstStartMs, request.lastEndMs)
         val avoid = if (output == Output.BOTH && request.layout == Layout.PIP) request.pipCorner else null
-        return DrivingMarksOverlay.effect(marks, pieces, avoid)
+        return DrivingMarksOverlay.effect(marks, pieces, avoid, request.pipSize.fraction)
     }
 
     private suspend fun exportOne(request: ExportRequest, output: Output, file: File, onProgress: (Int?) -> Unit) {

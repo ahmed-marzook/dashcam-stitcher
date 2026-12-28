@@ -13,7 +13,8 @@ enum class SpeedUnit(val label: String, val perMps: Double) {
 }
 
 /** One GPS speed reading; [tMs] is milliseconds from the trip's start. */
-data class SpeedSample(val tMs: Long, val mps: Double)
+/** One GPS speed reading. [course] is the heading in degrees (NaN when unknown). */
+data class SpeedSample(val tMs: Long, val mps: Double, val course: Double = Double.NaN)
 
 enum class EventKind(val label: String) {
     HARSH_BRAKING("Harsh braking"),
@@ -227,7 +228,7 @@ private fun robustMax(samples: List<SpeedSample>): Double {
 // $GPGSV, $GSENS (accelerometer, ignored), $JK... (ignored). No fix = "$GPRMC,,V,,,,,,,,,,N*53".
 
 /** A speed fix from one NMEA sentence. [utcMs] is milliseconds of the UTC day (or a 1 Hz index if no time). */
-internal data class NmeaFix(val utcMs: Long, val mps: Double)
+internal data class NmeaFix(val utcMs: Long, val mps: Double, val course: Double = Double.NaN)
 
 /** Fixes from one log file: RMC is preferred; VTG is the fallback when a log has no valid RMC. */
 internal class NmeaParse(val rmc: List<NmeaFix>, val vtg: List<NmeaFix>)
@@ -261,7 +262,8 @@ internal fun parseNmea(lines: Sequence<String>): NmeaParse {
                     val knots = fields.getOrNull(7)?.trim()?.toDoubleOrNull() ?: continue
                     val mps = knots * KNOT_MPS
                     if (mps < 0 || mps > MAX_PLAUSIBLE_MPS) continue
-                    rmc += NmeaFix(time, mps)
+                    val course = fields.getOrNull(8)?.trim()?.toDoubleOrNull()?.takeIf { it in 0.0..360.0 } ?: Double.NaN
+                    rmc += NmeaFix(time, mps, course)
                 }
                 "GGA", "GLL", "ZDA" -> {
                     // Only used to time VTG sentences, which carry no time of their own.
@@ -324,13 +326,13 @@ internal fun fixesToSamples(fixes: List<NmeaFix>, offsetMs: Long): List<SpeedSam
     val rel = fixes.map { f ->
         var d = f.utcMs - first
         if (d < -DAY_MS / 2) d += DAY_MS else if (d > DAY_MS / 2) d -= DAY_MS
-        d to f.mps
+        d to f
     }
     val min = rel.minOf { it.first }
     return rel.asSequence()
-        .map { (d, mps) -> d - min to mps }
+        .map { (d, f) -> d - min to f }
         .filter { it.first in 0..MAX_CLIP_LOG_MS }
-        .map { (d, mps) -> SpeedSample(offsetMs + d, mps) }
+        .map { (d, f) -> SpeedSample(offsetMs + d, f.mps, f.course) }
         .sortedBy { it.tMs }
         .toList()
 }

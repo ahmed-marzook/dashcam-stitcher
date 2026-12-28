@@ -42,7 +42,10 @@ data class UiState(
     val health: CardHealth? = null,
     val speedUnit: SpeedUnit = SpeedUnit.MPH,
     val drivingReview: Boolean = true,   // speed graph + harsh braking / hard acceleration
-    val marksOnSingle: Boolean = false,  // also draw marks on front/interior-only videos (slower)
+    val marksOnSingle: Boolean = false,
+    val hudDial: Boolean = true,      // video HUD parts, all on by default
+    val hudGraph: Boolean = true,
+    val hudCircle: Boolean = true,  // also draw marks on front/interior-only videos (slower)
     val showHistory: Boolean = false,
     val drivers: Map<String, Driver> = emptyMap(),   // who drove, by the trip's first clip name
     val showProgress: Boolean = false,
@@ -115,6 +118,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             speedUnit = enumPref("speedUnit", SpeedUnit.MPH),
             drivingReview = prefs.getBoolean("drivingReview", true),
             marksOnSingle = prefs.getBoolean("marksOnSingle", false),
+            hudDial = prefs.getBoolean("hudDial", true),
+            hudGraph = prefs.getBoolean("hudGraph", true),
+            hudCircle = prefs.getBoolean("hudCircle", true),
             drivers = prefs.getStringSet("drivers", emptySet())!!.mapNotNull { e ->
                 val (name, d) = e.split('|').takeIf { it.size == 2 } ?: return@mapNotNull null
                 runCatching { name to Driver.valueOf(d) }.getOrNull()
@@ -254,6 +260,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         prefs.edit { putBoolean("drivingReview", on) }
     }
 
+    fun setHud(dial: Boolean = _ui.value.hudDial, graph: Boolean = _ui.value.hudGraph, circle: Boolean = _ui.value.hudCircle) {
+        _ui.update { it.copy(hudDial = dial, hudGraph = graph, hudCircle = circle) }
+        prefs.edit { putBoolean("hudDial", dial); putBoolean("hudGraph", graph); putBoolean("hudCircle", circle) }
+    }
+
     fun setMarksOnSingle(on: Boolean) {
         _ui.update { it.copy(marksOnSingle = on) }
         prefs.edit { putBoolean("marksOnSingle", on) }
@@ -324,7 +335,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // One set of videos per trip: smaller files, and one problem trip can't spoil the rest.
         val requests = s.segments.map { seg ->
             val trip = s.tripsOnDate.firstOrNull { seg.clips.first() in it.clips }
-            val marks = trip?.let { speed(it) }?.takeIf { it.hasData }?.let { DrivingMarks(it, s.speedUnit) }
+            val marks = trip?.let { speed(it) }?.takeIf { it.hasData }?.takeIf { s.hudDial || s.hudGraph || s.hudCircle }
+                ?.let { DrivingMarks(it, s.speedUnit, s.hudDial, s.hudGraph, s.hudCircle, trip.start) }
             val trimmed = seg.firstStartMs > 0 || seg.lastEndMs != null
             val title = if (trimmed) seg.from.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HHmmss")) + "-" + seg.to.format(hms)
             else seg.from.format(day) + "-" + seg.to.format(hm)

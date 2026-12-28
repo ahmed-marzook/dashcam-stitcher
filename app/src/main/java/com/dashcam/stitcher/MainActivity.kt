@@ -455,19 +455,32 @@ private fun App(vm: MainViewModel = viewModel()) {
                         Switch(checked = ui.drivingReview, onCheckedChange = null, modifier = Modifier.padding(start = 8.dp))
                     }
                     if (ui.drivingReview) {
+                        Text("On-screen display in videos", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 12.dp))
                         Text(
-                            "Combined, Small and Smallest videos show your speed and a small banner when you brake or accelerate hard.",
+                            "A slim, see-through strip just above the dashcam's date line. Combined, Small and Smallest videos get it. Turn all three off for no display.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 8.dp),
                         )
+                        listOf(
+                            Triple("Speed dial", ui.hudDial) { on: Boolean -> vm.setHud(dial = on) },
+                            Triple("Speed graph and event pins", ui.hudGraph) { on: Boolean -> vm.setHud(graph = on) },
+                            Triple("G-force circle (braking, speeding up, turning)", ui.hudCircle) { on: Boolean -> vm.setHud(circle = on) },
+                        ).forEach { (label, on, set) ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth().toggleable(value = on, role = Role.Switch) { set(it) },
+                            ) {
+                                Text(label, Modifier.weight(1f))
+                                Switch(checked = on, onCheckedChange = null, modifier = Modifier.padding(start = 8.dp))
+                            }
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
                                 .toggleable(value = ui.marksOnSingle, role = Role.Switch) { vm.setMarksOnSingle(it) },
                         ) {
                             Column(Modifier.weight(1f)) {
-                                Text("Marks on front and interior videos too")
+                                Text("Display on front and interior videos too")
                                 Text(
                                     "Slower: those videos have to be re-made instead of just joined.",
                                     style = MaterialTheme.typography.bodySmall,

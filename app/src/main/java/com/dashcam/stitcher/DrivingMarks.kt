@@ -12,11 +12,30 @@ import androidx.media3.common.util.Size
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.BitmapOverlay
 import androidx.media3.effect.OverlayEffect
+import android.graphics.DashPathEffect
+import android.graphics.Path
+import android.graphics.SweepGradient
+import androidx.media3.common.OverlaySettings
+import androidx.media3.effect.StaticOverlaySettings
+import java.time.format.DateTimeFormatter
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /** Speed data to draw onto an exported video. */
-data class DrivingMarks(val speed: TripSpeed, val unit: SpeedUnit)
+data class DrivingMarks(
+    val speed: TripSpeed,
+    val unit: SpeedUnit,
+    val dial: Boolean = true,
+    val graph: Boolean = true,
+    val circle: Boolean = true,
+    val tripStart: java.time.LocalDateTime? = null,
+)
 
 /**
  * Where each joined clip lands in the finished video: output time [outStartUs] shows
@@ -25,43 +44,110 @@ data class DrivingMarks(val speed: TripSpeed, val unit: SpeedUnit)
  */
 data class TimePiece(val outStartUs: Long, val tripStartMs: Long)
 
-/** How long a banner stays up after the event ends. */
-private const val BANNER_LINGER_MS = 2_000L
 
-private val BRAKE_TEXT = Color.rgb(0xFF, 0x6B, 0x6B)
-private val ACCEL_TEXT = Color.rgb(0xFF, 0xA9, 0x4D)
+private const val G = 9.81
+private const val GRAPH_WINDOW_MS = 60_000L
+private const val CIRCLE_MAX_G = 0.4      // edge of the G circle
+private const val HARSH_G = 0.3           // dashed red ring ≈ the harsh-braking threshold
+private const val PIN_LINGER_MS = 2_000L
+
+private val BRAKE = Color.rgb(0xFF, 0x5A, 0x4E)
+private val ACCEL = Color.rgb(0xFF, 0xA9, 0x4D)
+private val LINE = Color.rgb(0xFF, 0xD5, 0x4F)
+private val BLUE = Color.rgb(0x3D, 0x8B, 0xFF)
+private val CLOCK = DateTimeFormatter.ofPattern("HH:mm:ss")
 
 /**
- * Draws a small speed box in a top corner, and a slim banner at the bottom during
- * harsh braking / hard acceleration, just above the dashcam's own date/speed strip.
- * [avoidCorner] keeps clear of the picture-in-picture box.
+ * A slim, see-through HUD along the bottom of the picture, just above the dashcam's own
+ * date/speed line: a speed dial (left), a rolling 60-second speed graph with pins at harsh
+ * braking / hard acceleration (middle) and a G-force circle (right). Each part can be off.
+ * Keeps clear of a picture-in-picture box in a bottom corner ([avoidCorner], [pipFraction]).
  */
 @OptIn(UnstableApi::class)
 class DrivingMarksOverlay(
     private val marks: DrivingMarks,
     private val pieces: List<TimePiece>,
     private val avoidCorner: PipCorner?,
+    private val pipFraction: Float = 0.3f,
 ) : BitmapOverlay() {
 
     private var bitmap: Bitmap? = null
     private var canvas: Canvas? = null
-    private var lastKey: String? = null
+    private var lastKey: Long = Long.MIN_VALUE
     private var k = 1f
+    private var stripH = 0
+    private var settings: OverlaySettings = StaticOverlaySettings.Builder().build()
 
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND }
     private val bold = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD) }
     private val regular = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.DEFAULT }
+
+    // Per-sample smoothed speed, forward and sideways acceleration (m/s²).
+    private val samples = marks.speed.samples
+    private val tArr = LongArray(samples.size) { samples[it].tMs }
+    private val vArr: DoubleArray
+    private val lonArr: DoubleArray
+    private val latArr: DoubleArray
+    private val dialMax: Int
+    private val graphStep: Int
+    private val graphMax: Int
+
+    init {
+        val n = samples.size
+        fun avg(src: DoubleArray, i: Int): Double {
+            var sum = 0.0; var c = 0
+            var j = i
+            while (j >= 0 && tArr[i] - tArr[j] <= 750) { sum += src[j]; c++; j-- }
+            j = i + 1
+            while (j < n && tArr[j] - tArr[i] <= 750) { sum += src[j]; c++; j++ }
+            return sum / c
+        }
+        val raw = DoubleArray(n) { samples[it].mps }
+        vArr = DoubleArray(n) { avg(raw, it) }
+        val lon = DoubleArray(n)
+        val lat = DoubleArray(n)
+        for (i in 1 until n - 1) {
+            val dt = (tArr[i + 1] - tArr[i - 1]) / 1000.0
+            if (dt <= 0 || dt > 3) continue
+            lon[i] = (vArr[i + 1] - vArr[i - 1]) / dt
+            val c0 = samples[i - 1].course
+            val c1 = samples[i + 1].course
+            if (!c0.isNaN() && !c1.isNaN() && vArr[i] > 3.0) {
+                var d = c1 - c0
+                if (d > 180) d -= 360 else if (d < -180) d += 360
+                lat[i] = (d * PI / 180 / dt * vArr[i]).coerceIn(-6.0, 6.0)
+            }
+        }
+        lonArr = DoubleArray(n) { avg(lon, it) }
+        latArr = DoubleArray(n) { avg(lat, it) }
+
+        val unitPerMps = marks.unit.perMps
+        val dialStep = if (marks.unit == SpeedUnit.MPH) 20 else 40
+        val top = marks.speed.maxMps * unitPerMps
+        dialMax = max(if (marks.unit == SpeedUnit.MPH) 100 else 160, ((top / dialStep).toInt() + 1) * dialStep)
+        graphStep = if (marks.unit == SpeedUnit.MPH) 20 else 30
+        graphMax = max(graphStep * 2, ((top / graphStep).toInt() + 1) * graphStep)
+    }
 
     override fun configure(videoSize: Size) {
         super.configure(videoSize)
         bitmap?.recycle()
-        bitmap = Bitmap.createBitmap(videoSize.width, videoSize.height, Bitmap.Config.ARGB_8888)
-        canvas = Canvas(bitmap!!)
-        // Designed for 1920 x 1080; scale to whatever the frame really is.
-        // Never smaller than 60 %, so the marks stay readable in 480p copies.
+        // Designed for 1920 x 1080; never below 60 % so it stays readable in 480p copies.
         k = maxOf(0.6f, min(videoSize.width / 1920f, videoSize.height / 1080f))
-        lastKey = null
+        stripH = (170 * k).roundToInt().coerceAtMost(videoSize.height / 3)
+        bitmap = Bitmap.createBitmap(videoSize.width, stripH, Bitmap.Config.ARGB_8888)
+        canvas = Canvas(bitmap!!)
+        // Bottom edge of the strip sits just above the dashcam's own date/speed line.
+        val bottomGap = 100 * k
+        settings = StaticOverlaySettings.Builder()
+            .setOverlayFrameAnchor(0f, -1f)
+            .setBackgroundFrameAnchor(0f, -1f + 2f * bottomGap / videoSize.height)
+            .build()
+        lastKey = Long.MIN_VALUE
     }
+
+    override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings = settings
 
     private fun tripMs(presentationTimeUs: Long): Long {
         val p = pieces.lastOrNull { it.outStartUs <= presentationTimeUs } ?: pieces.firstOrNull()
@@ -69,72 +155,277 @@ class DrivingMarksOverlay(
         return p.tripStartMs + (presentationTimeUs - p.outStartUs) / 1000
     }
 
+    /** Index i with tArr[i] <= t < tArr[i+1], or -1. */
+    private fun indexAt(t: Long): Int {
+        var lo = 0; var hi = tArr.size - 1
+        if (hi < 0 || t < tArr[0]) return -1
+        if (t >= tArr[hi]) return hi
+        while (hi - lo > 1) { val m = (lo + hi) ushr 1; if (tArr[m] <= t) lo = m else hi = m }
+        return lo
+    }
+
+    private fun interp(arr: DoubleArray, t: Long): Double? {
+        val i = indexAt(t)
+        if (i < 0) return null
+        if (i == tArr.size - 1) return if (t - tArr[i] <= 3000) arr[i] else null
+        val span = tArr[i + 1] - tArr[i]
+        if (span > 3000) return null
+        return arr[i] + (arr[i + 1] - arr[i]) * ((t - tArr[i]).toDouble() / span)
+    }
+
     override fun getBitmap(presentationTimeUs: Long): Bitmap {
         val bmp = bitmap ?: Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).also { bitmap = it; canvas = Canvas(it) }
         val t = tripMs(presentationTimeUs)
-        val speed = marks.speed.speedAt(t)?.let { (it * marks.unit.perMps).roundToInt() }
-        val event = marks.speed.events.firstOrNull { t >= it.startMs && t <= it.endMs + BANNER_LINGER_MS }
-        // Only redraw (and re-upload) when what's shown actually changes.
-        val key = "$speed|${event?.startMs}"
+        // Redraw 10 times a second: smooth enough, and the frame is only re-uploaded when it changes.
+        val key = t / 100
         if (key == lastKey) return bmp
         lastKey = key
         val c = canvas!!
         c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-        if (speed != null) drawSpeed(c, bmp.width, speed)
-        if (event != null) drawBanner(c, bmp.width, bmp.height, event)
+        draw(c, bmp.width.toFloat(), bmp.height.toFloat(), t)
         return bmp
     }
 
-    private fun drawSpeed(c: Canvas, w: Int, speed: Int) {
-        val boxW = 290 * k
-        val boxH = 150 * k
-        val top = 40 * k
-        val left = if (avoidCorner == PipCorner.TOP_RIGHT) 40 * k else w - 40 * k - boxW
-        fill.color = Color.argb(140, 0, 0, 0)
-        c.drawRect(left, top, left + boxW, top + boxH, fill)
-        val cx = left + boxW / 2
-        bold.color = Color.WHITE
-        bold.textSize = 88 * k
-        bold.textAlign = Paint.Align.CENTER
-        c.drawText("$speed", cx, top + 100 * k, bold)
-        regular.color = Color.argb(217, 255, 255, 255)
-        regular.textSize = 36 * k
-        regular.textAlign = Paint.Align.CENTER
-        c.drawText(marks.unit.label, cx, top + 138 * k, regular)
+    private fun draw(c: Canvas, w: Float, h: Float, t: Long) {
+        val margin = 40 * k
+        val gap = 24 * k
+        // Usable width, keeping clear of a picture-in-picture box in a bottom corner.
+        var left = margin
+        var right = w - margin
+        when (avoidCorner) {
+            PipCorner.BOTTOM_RIGHT -> right = w * (0.98f - pipFraction) - gap
+            PipCorner.BOTTOM_LEFT -> left = w * (0.02f + pipFraction) + gap
+            else -> {}
+        }
+        val dialD = h
+        val circleD = h * 0.92f
+        val speed = interp(vArr, t)
+        if (marks.dial) {
+            drawDial(c, left + dialD / 2, h / 2, dialD / 2, speed)
+            left += dialD + gap
+        }
+        if (marks.circle) {
+            drawCircle(c, right - circleD / 2, h / 2, circleD / 2, t)
+            right -= circleD + gap
+        }
+        if (marks.graph && right - left > 200 * k) {
+            // Don't let the graph sprawl across the whole road on wide frames.
+            val maxW = 760 * k
+            val gw = min(right - left, maxW)
+            val gx = if (right - left > maxW) (left + right - gw) / 2 else left
+            val gh = h * 0.86f
+            drawGraph(c, RectF(gx, (h - gh) / 2, gx + gw, (h + gh) / 2), t)
+        }
     }
 
-    private fun drawBanner(c: Canvas, w: Int, h: Int, e: DrivingEvent) {
-        val title = e.kind.label
-        val from = (e.fromMps * marks.unit.perMps).roundToInt()
-        val to = (e.toMps * marks.unit.perMps).roundToInt()
-        val secs = (e.endMs - e.startMs) / 1000.0
-        val detail = String.format("%d → %d %s in %.1f s", from, to, marks.unit.label, secs)
-        val colour = if (e.kind == EventKind.HARSH_BRAKING) BRAKE_TEXT else ACCEL_TEXT
+    // ---- Speed dial ------------------------------------------------------------------------------
 
-        bold.textSize = 32 * k
-        bold.textAlign = Paint.Align.LEFT
-        regular.textSize = 32 * k
-        regular.textAlign = Paint.Align.LEFT
-        val pad = 28 * k
-        val gap = 22 * k
-        val boxW = pad + bold.measureText(title) + gap + regular.measureText(detail) + pad * 0.8f
-        val boxH = 56 * k
-        val top = h - 150 * k
-        // Centred, unless a picture-in-picture box sits in a bottom corner: then go to the other side.
-        val left = when (avoidCorner) {
-            PipCorner.BOTTOM_RIGHT -> 40 * k
-            PipCorner.BOTTOM_LEFT -> w - 40 * k - boxW
-            else -> (w - boxW) / 2
+    private fun drawDial(c: Canvas, cx: Float, cy: Float, r: Float, mps: Double?) {
+        fill.shader = null
+        fill.color = Color.argb(95, 0, 0, 0)
+        c.drawCircle(cx, cy, r, fill)
+        val ar = r - 14 * k
+        val oval = RectF(cx - ar, cy - ar, cx + ar, cy + ar)
+        val startDeg = 135f
+        val sweep = 270f
+        stroke.shader = null
+        stroke.strokeWidth = 9 * k
+        stroke.color = Color.argb(70, 255, 255, 255)
+        c.drawArc(oval, startDeg, sweep, false, stroke)
+        val value = mps?.let { it * marks.unit.perMps } ?: 0.0
+        val frac = (value / dialMax).coerceIn(0.0, 1.0).toFloat()
+        if (frac > 0f) {
+            stroke.color = BLUE
+            c.drawArc(oval, startDeg, sweep * frac, false, stroke)
         }
-        fill.color = Color.argb(128, 0, 0, 0)
-        c.drawRect(RectF(left, top, left + boxW, top + boxH), fill)
+        // Ticks and a few labels.
+        val step = if (marks.unit == SpeedUnit.MPH) 20 else 40
+        regular.textSize = 15 * k
+        regular.textAlign = Paint.Align.CENTER
+        regular.color = Color.argb(200, 255, 255, 255)
+        stroke.strokeWidth = 2 * k
+        stroke.color = Color.argb(170, 255, 255, 255)
+        var v = 0
+        while (v <= dialMax) {
+            val a = Math.toRadians((startDeg + sweep * v / dialMax).toDouble())
+            val r1 = ar - 9 * k; val r2 = ar - 17 * k
+            c.drawLine(cx + (r1 * cos(a)).toFloat(), cy + (r1 * sin(a)).toFloat(),
+                cx + (r2 * cos(a)).toFloat(), cy + (r2 * sin(a)).toFloat(), stroke)
+            // Only the two ends are numbered, so the big speed reading stays clear.
+            if (v == 0 || v + step > dialMax) {
+                val rl = ar - 30 * k
+                c.drawText("$v", cx + (rl * cos(a)).toFloat(), cy + (rl * sin(a)).toFloat() + 5 * k, regular)
+            }
+            v += step
+        }
+        bold.color = Color.WHITE
+        bold.textAlign = Paint.Align.CENTER
+        bold.textSize = 46 * k
+        c.drawText(mps?.let { "${(it * marks.unit.perMps).roundToInt()}" } ?: "–", cx, cy + 14 * k, bold)
+        regular.textSize = 17 * k
+        regular.color = Color.argb(220, 255, 255, 255)
+        c.drawText(marks.unit.label, cx, cy + r * 0.62f, regular)
+    }
+
+    // ---- Rolling speed graph ---------------------------------------------------------------------
+
+    private fun drawGraph(c: Canvas, box: RectF, t: Long) {
+        fill.shader = null
+        fill.color = Color.argb(85, 0, 0, 0)
+        val rr = 14 * k
+        c.drawRoundRect(box, rr, rr, fill)
+        val plot = RectF(box.left + 40 * k, box.top + 30 * k, box.right - 16 * k, box.bottom - 24 * k)
+        val t0 = t - GRAPH_WINDOW_MS
+        fun x(tt: Long) = plot.left + plot.width() * ((tt - t0).toFloat() / GRAPH_WINDOW_MS)
+        fun y(mps: Double) = plot.bottom - plot.height() * ((mps * marks.unit.perMps) / graphMax).toFloat().coerceIn(0f, 1.05f)
+
+        // Grid and speed labels.
+        regular.textSize = 14 * k
+        regular.textAlign = Paint.Align.RIGHT
+        regular.color = Color.argb(190, 255, 255, 255)
+        stroke.shader = null
+        stroke.strokeWidth = 1.5f * k
+        stroke.color = Color.argb(55, 255, 255, 255)
+        stroke.pathEffect = DashPathEffect(floatArrayOf(6 * k, 6 * k), 0f)
+        var g = 0
+        while (g <= graphMax) {
+            val gy = plot.bottom - plot.height() * g / graphMax
+            if (g > 0) c.drawLine(plot.left, gy, plot.right, gy, stroke)
+            c.drawText("$g", plot.left - 8 * k, gy + 5 * k, regular)
+            g += graphStep
+        }
+        stroke.pathEffect = null
+        // Clock times along the bottom.
+        regular.textAlign = Paint.Align.CENTER
+        listOf(t0 to 0f, t0 + GRAPH_WINDOW_MS / 2 to 0.5f).forEach { (tt, f) ->
+            val label = marks.tripStart?.plusNanos(tt * 1_000_000)?.format(CLOCK) ?: "−${(t - tt) / 1000} s"
+            c.drawText(label, plot.left + plot.width() * f, box.bottom - 6 * k, regular)
+        }
+        regular.textAlign = Paint.Align.RIGHT
+        c.drawText("now", plot.right, box.bottom - 6 * k, regular)
+
+        // The speed line: yellow, red while braking hard, orange while speeding up hard.
+        val from = max(0, indexAt(t0))
+        val to = indexAt(t)
+        if (to >= 0 && samples.isNotEmpty()) {
+            val area = Path()
+            var started = false
+            stroke.strokeWidth = 4 * k
+            var px = 0f; var py = 0f
+            for (i in from..to) {
+                if (tArr[i] < t0) continue
+                val xi = x(tArr[i]); val yi = y(vArr[i])
+                if (!started) { area.moveTo(xi, plot.bottom); area.lineTo(xi, yi); started = true }
+                else {
+                    val gap = tArr[i] - tArr[i - 1] > 3000
+                    if (!gap) {
+                        stroke.color = when {
+                            lonArr[i] <= -2.0 -> BRAKE
+                            lonArr[i] >= 2.0 -> ACCEL
+                            else -> LINE
+                        }
+                        c.drawLine(px, py, xi, yi, stroke)
+                    }
+                    area.lineTo(xi, yi)
+                }
+                px = xi; py = yi
+            }
+            val now = interp(vArr, t)
+            if (started) {
+                if (now != null) {
+                    val nx = x(t); val ny = y(now)
+                    c.drawLine(px, py, nx, ny, stroke)
+                    area.lineTo(nx, ny); area.lineTo(nx, plot.bottom)
+                    fill.color = Color.argb(45, 0xFF, 0xD5, 0x4F)
+                    area.close()
+                    c.drawPath(area, fill)
+                    fill.color = Color.WHITE
+                    c.drawCircle(nx, ny, 6 * k, fill)
+                } else {
+                    area.lineTo(px, plot.bottom); area.close()
+                    fill.color = Color.argb(45, 0xFF, 0xD5, 0x4F)
+                    c.drawPath(area, fill)
+                }
+            }
+        }
+
+        // Pin at the latest harsh braking / hard acceleration still on screen.
+        val e = marks.speed.events.lastOrNull { it.startMs <= t && it.endMs + PIN_LINGER_MS >= t0 && it.startMs >= t0 - 5_000 }
+        if (e != null) {
+            val ex = x(max(e.startMs, t0))
+            val ey = interp(vArr, e.startMs)?.let { y(it) } ?: plot.top
+            val colour = if (e.kind == EventKind.HARSH_BRAKING) BRAKE else ACCEL
+            stroke.strokeWidth = 2 * k
+            stroke.color = Color.argb(200, 255, 255, 255)
+            c.drawLine(ex, box.top + 24 * k, ex, ey, stroke)
+            fill.color = colour
+            c.drawCircle(ex, ey, 7 * k, fill)
+            fill.color = Color.WHITE
+            c.drawCircle(ex, ey, 3 * k, fill)
+            val fromV = (e.fromMps * marks.unit.perMps).roundToInt()
+            val toV = (e.toMps * marks.unit.perMps).roundToInt()
+            val detail = "  $fromV → $toV ${marks.unit.label}"
+            bold.textSize = 17 * k
+            bold.textAlign = Paint.Align.LEFT
+            bold.color = colour
+            regular.textSize = 17 * k
+            regular.textAlign = Paint.Align.LEFT
+            regular.color = Color.WHITE
+            val tw = bold.measureText(e.kind.label) + regular.measureText(detail)
+            val lx = (ex + 8 * k).coerceAtMost(box.right - 12 * k - tw).coerceAtLeast(box.left + 12 * k)
+            val ly = box.top + 22 * k
+            c.drawText(e.kind.label, lx, ly, bold)
+            c.drawText(detail, lx + bold.measureText(e.kind.label), ly, regular)
+        }
+    }
+
+    // ---- G-force circle --------------------------------------------------------------------------
+
+    private fun drawCircle(c: Canvas, cx: Float, cy: Float, r: Float, t: Long) {
+        fill.shader = null
+        fill.color = Color.argb(95, 0, 0, 0)
+        c.drawCircle(cx, cy, r, fill)
+        stroke.shader = null
+        stroke.pathEffect = null
+        stroke.strokeWidth = 1.5f * k
+        stroke.color = Color.argb(70, 255, 255, 255)
+        c.drawLine(cx - r, cy, cx + r, cy, stroke)
+        c.drawLine(cx, cy - r, cx, cy + r, stroke)
+        for (gRing in listOf(0.1, 0.2)) c.drawCircle(cx, cy, (r * gRing / CIRCLE_MAX_G).toFloat(), stroke)
+        stroke.color = Color.argb(170, 0xFF, 0x5A, 0x4E)
+        stroke.strokeWidth = 2 * k
+        stroke.pathEffect = DashPathEffect(floatArrayOf(5 * k, 5 * k), 0f)
+        c.drawCircle(cx, cy, (r * HARSH_G / CIRCLE_MAX_G).toFloat(), stroke)
+        stroke.pathEffect = null
+
+        regular.textSize = 12 * k
+        regular.textAlign = Paint.Align.CENTER
+        regular.color = Color.argb(170, 255, 255, 255)
+        c.drawText("ACCEL", cx, cy - r + 15 * k, regular)
+        c.drawText("BRAKE", cx, cy + r - 6 * k, regular)
+
+        val lon = (interp(lonArr, t) ?: 0.0) / G
+        val lat = (interp(latArr, t) ?: 0.0) / G
+        val mag = hypot(lon, lat)
+        val s = if (mag > CIRCLE_MAX_G) CIRCLE_MAX_G / mag else 1.0
+        val dx = (lat * s / CIRCLE_MAX_G * (r - 8 * k)).toFloat()
+        val dy = (-lon * s / CIRCLE_MAX_G * (r - 8 * k)).toFloat()
+        val colour = when {
+            mag >= HARSH_G -> BRAKE.takeIf { lon < 0 } ?: ACCEL
+            mag >= 0.15 -> LINE
+            else -> Color.rgb(0x7C, 0xE0, 0x9A)
+        }
+        stroke.color = colour
+        stroke.strokeWidth = 6 * k
+        if (abs(dx) + abs(dy) > 2 * k) c.drawLine(cx, cy, cx + dx, cy + dy, stroke)
+        fill.color = Color.WHITE
+        c.drawCircle(cx + dx, cy + dy, 8 * k, fill)
         fill.color = colour
-        c.drawRect(left, top, left + 8 * k, top + boxH, fill)
-        val baseline = top + boxH / 2 + 11 * k
-        bold.color = colour
-        c.drawText(title, left + pad, baseline, bold)
-        regular.color = Color.argb(230, 255, 255, 255)
-        c.drawText(detail, left + pad + bold.measureText(title) + gap, baseline, regular)
+        c.drawCircle(cx + dx, cy + dy, 5 * k, fill)
+        bold.textSize = 14 * k
+        bold.textAlign = Paint.Align.LEFT
+        bold.color = Color.argb(220, 255, 255, 255)
+        c.drawText(String.format("%.2f g", mag), cx + r * 0.38f, cy + r * 0.72f, bold)
     }
 
     override fun release() {
@@ -144,7 +435,7 @@ class DrivingMarksOverlay(
     }
 
     companion object {
-        fun effect(marks: DrivingMarks, pieces: List<TimePiece>, avoidCorner: PipCorner?) =
-            OverlayEffect(listOf(DrivingMarksOverlay(marks, pieces, avoidCorner)))
+        fun effect(marks: DrivingMarks, pieces: List<TimePiece>, avoidCorner: PipCorner?, pipFraction: Float = 0.3f) =
+            OverlayEffect(listOf(DrivingMarksOverlay(marks, pieces, avoidCorner, pipFraction)))
     }
 }

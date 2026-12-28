@@ -27,7 +27,7 @@ Other dashcams will probably need changes; see **Future ideas** below.
 - **Driving review**, from the dashcam's own GPS data:
   - Speed graph, in mph or km/h.
   - Harsh braking and hard acceleration, marked on the graph and listed. Tap one to jump to that moment.
-  - Optional speed box and small event banner drawn into exported videos.
+  - A slim, see-through on-screen display in exported videos, just above the dashcam's own date line: a speed dial, a rolling 60-second speed graph with pins at each event, and a G-force circle (braking, speeding up and turning, from GPS speed and heading). Each part can be switched off; all are on by default.
   - A score out of 100 for each trip, and a **Driving progress** page with averages, rates per 10 miles and a trend.
   - Tag each trip as driven by the learner or by someone else, and filter progress by driver.
 - **Copes with flaky card readers.** It copies the clips to the phone before joining them, waits and resumes if the card drops out, and checks free space first. It also shows a card health check.
