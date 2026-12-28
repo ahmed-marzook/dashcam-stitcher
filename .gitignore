@@ -1,0 +1,23 @@
+# Build output and IDE state
+.gradle/
+.kotlin/
+build/
+app/build/
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Machine-specific (Android SDK path)
+local.properties
+
+# Never commit dashcam footage, GPS logs or signing keys
+*.MP4
+*.mp4
+*.NMEA
+*.INFO
+*.jks
+*.keystore
+28 Dec drive/
+layout-previews.png
