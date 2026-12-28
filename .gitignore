@@ -21,3 +21,6 @@ local.properties
 *.keystore
 28 Dec drive/
 layout-previews.png
+
+# Python
+__pycache__/

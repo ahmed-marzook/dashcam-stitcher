@@ -1,0 +1,21 @@
+{
+  "id": "viofo",
+  "name": "VIOFO",
+  "models": "A119, A129, A139, A229 and other Novatek-based cameras with the same naming",
+  "tested": false,
+  "detect": ["DCIM/Movie"],
+  "sources": {
+    "NORMAL": ["DCIM/Movie"],
+    "PARKING": ["DCIM/Movie/Parking"],
+    "IMPACT": ["DCIM/Movie/RO"]
+  },
+  "folderPerClip": false,
+  "clipName": "^(?<y>\\d{4})_?(?<M>\\d{2})(?<d>\\d{2})_?(?<h>\\d{2})(?<m>\\d{2})(?<s>\\d{2})_\\d+(?<cam>[FRI])?P?\\.(MP4|MOV|TS)$",
+  "cameras": { "F": "front", "R": "rear", "I": "interior", "": "front" },
+  "gps": "novatek",
+  "infoThumbnails": false,
+  "clock": "PHONE",
+  "examples": {
+    "clipName": ["2019_0605_104508_002F.MP4", "2019_0605_104508_002R.MP4", "20230501123456_000123F.MP4", "20230501123456_000123I.MP4", "20230501123456_000124FP.MP4", "2019_0605_104508_002.MP4"]
+  }
+}

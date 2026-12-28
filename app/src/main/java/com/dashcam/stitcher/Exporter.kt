@@ -81,7 +81,9 @@ data class ExportRequest(
     val pipSize: PipSize = PipSize.MEDIUM,
     val tripStart: java.time.LocalDateTime? = null, // for lining speed data up with the video
     val marks: DrivingMarks? = null,                // speed + braking/acceleration marks
-    val marksOnSingle: Boolean = false,             // also mark front/interior-only videos (slower)
+    val marksOnSingle: Boolean = false,
+    val mainLabel: String = "Front",     // what the dashcam's cameras are called, for file names
+    val secondLabel: String = "Interior",             // also mark front/interior-only videos (slower)
 )
 
 /** Builds Media3 compositions for each output type. */

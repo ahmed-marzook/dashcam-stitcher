@@ -1,0 +1,25 @@
+{
+  "id": "stz-dr900",
+  "name": "STZ-DR900",
+  "models": "STZ-DR900 (front + interior, Japan)",
+  "tested": true,
+  "detect": ["NORMAL"],
+  "sources": {
+    "NORMAL": ["NORMAL"],
+    "PARKING": ["PARKING"],
+    "MANUAL": ["MANUAL"],
+    "IMPACT": ["IMPACT"]
+  },
+  "folderPerClip": true,
+  "clipName": "^(?<y>\\d{2})(?<M>\\d{2})(?<d>\\d{2})(?<h>\\d{2})(?<m>\\d{2})(?<s>\\d{2})$",
+  "fileName": "_(?<cam>FR|IN)\\.MP4$",
+  "cameras": { "FR": "front", "IN": "interior" },
+  "gps": "nmea-folder",
+  "nmeaFolder": "NMEA",
+  "infoThumbnails": true,
+  "clock": "JAPAN",
+  "examples": {
+    "clipName": ["261228003652"],
+    "fileName": ["261228003652_FR.MP4", "261228003652_IN.MP4"]
+  }
+}

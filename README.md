@@ -2,9 +2,21 @@
 
 An Android app that turns a dashcam's one-minute clips into whole-trip videos, straight from the SD card (plugged into the phone with a USB card reader). It also reads the dashcam's GPS log to review driving: speed, harsh braking and hard acceleration. It was built for a learner driver.
 
-## Supported dashcam
+## Supported dashcams
 
-So far this has only been built and tested with the **STZ-DR900**, a Japanese-market front-and-interior dashcam. It expects that camera's card layout:
+| Dashcam | Videos | GPS (speed, driving review, display) | Tried on a real card |
+|---|---|---|---|
+| **STZ-DR900** (front + interior) | ✅ | ✅ separate NMEA logs | ✅ |
+| **VIOFO** A119, A129, A139, A229 (front, rear, interior) | ✅ | ✅ embedded in the MP4 (Novatek freeGPS) | ❌ not yet: tested only with clips converted from STZ-DR900 footage |
+
+The app detects the dashcam from the card (or you can choose it under **Dashcam**) and only shows what that camera can do:
+
+- a single-camera card makes one video;
+- a card without GPS has no speed, driving review or on-screen display.
+
+**Your dashcam isn't listed?** Most cameras can be added with one small file and no code. See [docs/ADDING_A_DASHCAM.md](docs/ADDING_A_DASHCAM.md), or open a **New dashcam** issue with the app's "Share card layout" text. The same GPS reader as VIOFO should also work for other Novatek-based cameras (Vantrue, Azdome, Rove, Anker Roav), once someone adds a profile for their file names.
+
+<details><summary>STZ-DR900 card layout</summary>
 
 | What | Where / format |
 |---|---|
@@ -13,8 +25,7 @@ So far this has only been built and tested with the **STZ-DR900**, a Japanese-ma
 | Thumbnails | `<name>/.INFO/<name>_FR.JPG` and `_IN.JPG` |
 | GPS log | `NMEA/<folder>/<name>/<name>.NMEA`: standard `$GPRMC` sentences at 2 Hz (speed in knots), plus the camera's own `$GSENS` accelerometer lines and `$JK…` lines |
 | Clock | Set to Japan time (GMT+9) out of the box. The app has a time zone setting to correct it. |
-
-Other dashcams will probably need changes; see **Future ideas** below.
+</details>
 
 ## What it does
 
@@ -27,7 +38,13 @@ Other dashcams will probably need changes; see **Future ideas** below.
 - **Driving review**, from the dashcam's own GPS data:
   - Speed graph, in mph or km/h.
   - Harsh braking and hard acceleration, marked on the graph and listed. Tap one to jump to that moment.
-  - A slim, see-through on-screen display in exported videos, just above the dashcam's own date line: a speed dial, a rolling 60-second speed graph with pins at each event, and a G-force circle (braking, speeding up and turning, from GPS speed and heading). Each part can be switched off; all are on by default.
+  - A slim, see-through on-screen display along the bottom of exported videos:
+    - a speed dial;
+    - a rolling 60-second speed graph with pins at each event;
+    - the date and time;
+    - a G-force circle (braking, speeding up and turning, from GPS speed and heading).
+
+    Each part can be switched off; all are on by default.
   - A score out of 100 for each trip, and a **Driving progress** page with averages, rates per 10 miles and a trend.
   - Tag each trip as driven by the learner or by someone else, and filter progress by driver.
 - **Copes with flaky card readers.** It copies the clips to the phone before joining them, waits and resumes if the card drops out, and checks free space first. It also shows a card health check.
@@ -55,23 +72,20 @@ The thresholds are in `SpeedData.kt` and the weights in `DrivingScore.kt`.
 
 | File | What it does |
 |---|---|
-| `CardScanner.kt` | Reads the card through the Storage Access Framework: clips, trips, thumbnails, GPS, card health |
+| `DashcamProfile.kt`, `assets/dashcams/*.json` | Dashcam profiles: folders, file names, cameras, GPS type, clock |
+| `CardScanner.kt` | Reads the card through the Storage Access Framework, following the profile: clips, trips, thumbnails, GPS, card health |
+| `NovatekGps.kt` | Reads GPS embedded in Novatek-based cameras' MP4s (VIOFO and others) |
 | `Exporter.kt` | Media3 compositions for each video type and layout |
 | `ExportService.kt` | Foreground service that copies the clips, runs the exports and saves them to Movies/Dashcam |
-| `DrivingMarks.kt` | The speed box and event banner drawn onto video frames |
+| `DrivingMarks.kt` | The on-screen display (speed dial, graph, date and time, G-force circle) drawn onto video frames |
 | `SpeedData.kt` | NMEA parsing and harsh braking / hard acceleration detection |
 | `DrivingScore.kt`, `ProgressScreen.kt` | Trip scores and the progress page |
 | `MainActivity.kt`, `MainViewModel.kt`, `PreviewScreen.kt`, `SpeedGraph.kt`, `LayoutPreview.kt`, `HistoryScreen.kt`, `CardHealth.kt` | Screens and state |
 
 ## Future ideas
 
-- **Work with other dashcams.** The DR900-specific details are currently in `CardScanner.kt` and `SpeedData.kt`. They could move into a *dashcam profile* for each model, covering:
-  - folder names and how clips are named (and how the date and time are read from the name);
-  - which file is which camera (`_FR`/`_IN`, `_F`/`_R`, `A`/`B`, …), including single-camera and three-camera models;
-  - where the thumbnails are, if there are any;
-  - the GPS format: separate NMEA files, GPS embedded in the MP4, or none;
-  - the clip length and the default clock time zone.
-- **Detect the camera automatically** by looking at the card's folders and file names, with a manual choice as a fallback.
+- **More dashcams:** profiles for Vantrue, Azdome, Rove and Anker Roav (same GPS reader as VIOFO), then 70mai (GPS in a separate `GPSData` text file), BlackVue (`.gps` files), Nextbase, Thinkware and Garmin. Each needs sample files from a real card.
+- **Three-camera videos:** front + interior + rear in one video. Today, a three-camera card combines front and interior.
 - **Use the dashcam's accelerometer** (`$GSENS`, 10 Hz) alongside GPS for sharper braking detection. This needs the camera's mounting angle to be worked out first.
 - **Keep driving history on the phone**, so scores survive after the dashcam records over old footage.
 - **Speed limits.** Compare speed against the local limit, for example from OpenStreetMap data.

@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.material3.Switch
 import android.Manifest
+import kotlinx.coroutines.launch
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -139,6 +140,8 @@ private fun App(vm: MainViewModel = viewModel()) {
     var showDatePicker by remember { mutableStateOf(false) }
     var showClock by remember { mutableStateOf(false) }
     var showSpeed by remember { mutableStateOf(false) }
+    var showDashcam by remember { mutableStateOf(false) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
 
     if (ui.showProgress) {
         val sessions = ui.progress?.filter { ui.progressFilter == null || it.driver == ui.progressFilter }
@@ -159,10 +162,12 @@ private fun App(vm: MainViewModel = viewModel()) {
     }
 
     ui.previewing?.let { trip ->
-        val speed by produceState<TripSpeed?>(null, trip, ui.drivingReview) { value = vm.speed(trip) }
+        val speed by produceState<TripSpeed?>(null, trip, ui.review) { value = vm.speed(trip) }
         PreviewScreen(
             speed = speed,
             unit = ui.speedUnit,
+            mainLabel = "${ui.mainCam.label} camera",
+            secondLabel = ui.secondCam?.let { "${it.label} camera" },
             trip = trip,
             initialTrim = ui.trims[trip.start],
             onDone = { vm.setTrim(trip, it) },
@@ -223,6 +228,20 @@ private fun App(vm: MainViewModel = viewModel()) {
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
+                                when {
+                                    ui.profile == null && ui.dashcamChoice == null -> "Dashcam: not recognised yet"
+                                    ui.profile == null -> "Dashcam: ${ui.profiles.firstOrNull { it.id == ui.dashcamChoice }?.name}"
+                                    ui.dashcamChoice == null -> "Dashcam: ${ui.profile!!.name} (detected)"
+                                    else -> "Dashcam: ${ui.profile!!.name}"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = { showDashcam = true }) { Text("Dashcam") }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
                                 if (ui.clock.zone == null) "Times as recorded by the dashcam"
                                 else "Dashcam clock: ${ui.clock.label}. Shown in this phone's time.",
                                 style = MaterialTheme.typography.bodySmall,
@@ -231,7 +250,14 @@ private fun App(vm: MainViewModel = viewModel()) {
                             )
                             TextButton(onClick = { showClock = true }) { Text("Time zone") }
                         }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (ui.profile?.hasGps == false) {
+                            Text(
+                                "This dashcam doesn't record GPS, so there's no speed, driving review or on-screen display.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 8.dp),
+                            )
+                        } else Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
                                 "Speed in ${ui.speedUnit.label} · driving review " + if (ui.drivingReview) "on" else "off",
                                 style = MaterialTheme.typography.bodySmall,
@@ -254,7 +280,7 @@ private fun App(vm: MainViewModel = viewModel()) {
                 item {
                     Section("Recordings") {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
-                            Source.entries.forEach { s ->
+                            (ui.profile?.sourceList ?: listOf(Source.NORMAL)).forEach { s ->
                                 FilterChip(selected = ui.source == s, onClick = { vm.setSource(s) }, label = { Text(s.label) })
                             }
                         }
@@ -267,7 +293,7 @@ private fun App(vm: MainViewModel = viewModel()) {
                                 Text("Date")
                             }
                         }
-                        if (ui.drivingReview) {
+                        if (ui.review) {
                             OutlinedButton(
                                 onClick = vm::openProgress,
                                 enabled = ui.trips.isNotEmpty(),
@@ -287,7 +313,8 @@ private fun App(vm: MainViewModel = viewModel()) {
                                     checked = trip.start in ui.checkedTrips,
                                     trim = ui.trims[trip.start],
                                     vm = vm,
-                                    review = ui.drivingReview,
+                                    review = ui.review,
+                                    secondCam = ui.secondCam,
                                     driver = ui.drivers[trip.clips.first().name],
                                     unit = ui.speedUnit,
                                     onToggle = { vm.toggleTrip(trip) },
@@ -296,7 +323,8 @@ private fun App(vm: MainViewModel = viewModel()) {
                             }
                             if (ui.tripsOnDate.isNotEmpty()) {
                                 Text(
-                                    "Tap the inside picture to see who was driving, or ▶ to watch the trip and keep just part of it.",
+                                    if (ui.secondCam == CamRole.INTERIOR) "Tap the inside picture to see who was driving, or ▶ to watch the trip and keep just part of it."
+                                    else "Tap ▶ to watch the trip and keep just part of it.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.padding(top = 4.dp),
@@ -308,17 +336,13 @@ private fun App(vm: MainViewModel = viewModel()) {
                     // ---- Outputs ----
                     item {
                         Section("Videos to make") {
-                            Output.entries.forEach { o ->
-                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().toggleable(value = o in ui.outputs, role = Role.Checkbox, onValueChange = { vm.toggleOutput(o) })) {
-                                    Checkbox(checked = o in ui.outputs, onCheckedChange = null, modifier = Modifier.padding(12.dp))
-                                    Text(when (o) {
-                                        Output.FRONT -> "Front camera"
-                                        Output.INTERIOR -> "Interior camera"
-                                        Output.BOTH -> "Both cameras together"
-                                    })
+                            ui.availableOutputs.forEach { o ->
+                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().toggleable(value = o in ui.activeOutputs, enabled = ui.secondCam != null, role = Role.Checkbox, onValueChange = { vm.toggleOutput(o) })) {
+                                    Checkbox(checked = o in ui.activeOutputs, onCheckedChange = null, enabled = ui.secondCam != null, modifier = Modifier.padding(12.dp))
+                                    Text(ui.outputLabel(o))
                                 }
                             }
-                            if (Output.BOTH in ui.outputs) {
+                            if (Output.BOTH in ui.activeOutputs) {
                                 Text(
                                     "Combined video layout",
                                     style = MaterialTheme.typography.labelLarge,
@@ -350,7 +374,7 @@ private fun App(vm: MainViewModel = viewModel()) {
                         val segments = ui.segments
                         val busy = export is ExportState.Running
                         val trips = segments.size
-                        val count = ui.outputs.size * trips
+                        val count = ui.activeOutputs.size * trips
                         val needed = ui.spaceNeededBytes
                         val free = remember(needed, export) {
                             runCatching { android.os.StatFs(context.getExternalFilesDir(null)!!.path).availableBytes }.getOrNull()
@@ -388,7 +412,8 @@ private fun App(vm: MainViewModel = viewModel()) {
                             )
                         }
                         Text(
-                            "Each trip gets its own videos, saved to Movies/Dashcam. Front and interior are quick; the combined video takes longer because it's re-made.",
+                            if (ui.secondCam == null) "Each trip gets its own video, saved to Movies/Dashcam."
+                            else "Each trip gets its own videos, saved to Movies/Dashcam. Single-camera videos are quick; the combined video takes longer because it's re-made.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(top = 6.dp),
@@ -457,7 +482,7 @@ private fun App(vm: MainViewModel = viewModel()) {
                     if (ui.drivingReview) {
                         Text("On-screen display in videos", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 12.dp))
                         Text(
-                            "A slim, see-through strip just above the dashcam's date line. Combined, Small and Smallest videos get it. Turn all three off for no display.",
+                            "A slim, see-through strip along the bottom edge. Combined, Small and Smallest videos get it. Turn them all off for no display.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -465,6 +490,7 @@ private fun App(vm: MainViewModel = viewModel()) {
                             Triple("Speed dial", ui.hudDial) { on: Boolean -> vm.setHud(dial = on) },
                             Triple("Speed graph and event pins", ui.hudGraph) { on: Boolean -> vm.setHud(graph = on) },
                             Triple("G-force circle (braking, speeding up, turning)", ui.hudCircle) { on: Boolean -> vm.setHud(circle = on) },
+                            Triple("Date and time", ui.hudClock) { on: Boolean -> vm.setHud(clock = on) },
                         ).forEach { (label, on, set) ->
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -493,6 +519,61 @@ private fun App(vm: MainViewModel = viewModel()) {
                 }
             },
             confirmButton = { TextButton(onClick = { showSpeed = false }) { Text("Close") } },
+        )
+    }
+
+    if (showDashcam) {
+        AlertDialog(
+            onDismissRequest = { showDashcam = false },
+            title = { Text("Dashcam") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        "Which dashcam the card comes from. The app only shows what your dashcam can do: " +
+                            "single-camera cards get one video, and cards without GPS get no speed or driving review.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    val choices = listOf<Pair<String?, Pair<String, String>>>(null to ("Detect automatically" to "Recommended")) +
+                        ui.profiles.map { p -> p.id to (p.name to (p.models + if (p.tested) "" else " · not yet tried on a real card")) }
+                    choices.forEach { (id, text) ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth().selectable(
+                                selected = ui.dashcamChoice == id, role = Role.RadioButton,
+                                onClick = { vm.setDashcam(id); showDashcam = false },
+                            ),
+                        ) {
+                            RadioButton(selected = ui.dashcamChoice == id, onClick = null, modifier = Modifier.padding(12.dp))
+                            Column {
+                                Text(text.first)
+                                Text(text.second, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                    Text("Dashcam not listed?", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 12.dp))
+                    Text(
+                        "Share the card's folder and file names (no videos, no GPS data) so support can be added, or add it yourself.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 4.dp)) {
+                        OutlinedButton(enabled = ui.cardUri != null, onClick = {
+                            scope.launch {
+                                val text = vm.cardLayoutText()
+                                val send = Intent(Intent.ACTION_SEND).setType("text/plain")
+                                    .putExtra(Intent.EXTRA_SUBJECT, "Dashcam card layout")
+                                    .putExtra(Intent.EXTRA_TEXT, text)
+                                context.startActivity(Intent.createChooser(send, "Share card layout"))
+                            }
+                        }) { Text("Share card layout") }
+                        TextButton(onClick = {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(ADD_DASHCAM_URL)))
+                        }) { Text("How to add one") }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showDashcam = false }) { Text("Close") } },
         )
     }
 
@@ -534,6 +615,7 @@ private fun TripRow(
     trim: Trim?,
     vm: MainViewModel,
     review: Boolean,
+    secondCam: CamRole?,
     driver: Driver?,
     unit: SpeedUnit,
     onToggle: () -> Unit,
@@ -550,7 +632,10 @@ private fun TripRow(
         // Road at the start, and the inside camera a little way in, once the driver has settled.
         Thumb(trip.clips.first(), vm)
         Spacer(Modifier.width(3.dp))
-        Thumb(trip.clips[trip.clips.size / 2], vm, front = false, onClick = { showInside = true })
+        if (secondCam != null) {
+            Thumb(trip.clips[trip.clips.size / 2], vm, front = false,
+                onClick = if (secondCam == CamRole.INTERIOR) ({ showInside = true }) else null)
+        }
         if (showInside) InsideDialog(trip, vm) { showInside = false }
         Column(Modifier.weight(1f).padding(start = 10.dp)) {
             Text("${trip.start.format(HM)} – ${trip.end.format(HM)}", fontWeight = FontWeight.Medium)
@@ -734,3 +819,6 @@ private fun share(context: android.content.Context, uri: Uri) {
 
 private fun gb(bytes: Long): String =
     if (bytes < 1_000_000_000L) "${(bytes / 1_000_000L).coerceAtLeast(1)} MB" else String.format("%.1f GB", bytes / 1e9)
+
+/** The guide for adding support for another dashcam. */
+private const val ADD_DASHCAM_URL = "https://github.com/ahmed-marzook/dashcam-stitcher/blob/main/docs/ADDING_A_DASHCAM.md"

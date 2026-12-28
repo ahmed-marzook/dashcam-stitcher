@@ -19,17 +19,19 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import kotlin.math.abs
 
-/** The dashcam's recording folders. NORMAL is ordinary driving. */
-enum class Source(val folder: String, val label: String) {
-    NORMAL("NORMAL", "Driving"),
-    PARKING("PARKING", "Parking"),
-    MANUAL("MANUAL", "Manual"),
-    IMPACT("IMPACT", "Impact"),
+/** Kinds of recording. NORMAL is ordinary driving; each dashcam profile says which folders hold which. */
+enum class Source(val label: String) {
+    NORMAL("Driving"),
+    PARKING("Parking"),
+    MANUAL("Manual"),
+    IMPACT("Impact"),
 }
 
 /**
- * One recording slot (usually 1 minute) with its front and interior files.
- * [start] is already corrected to the phone's time zone; [name] is the folder name as the dashcam wrote it.
+ * One recording slot (usually 1 minute) with its video files. [front] is the main camera (the front one
+ * when the dashcam has one) and [interior] the second camera (interior, or rear when there's no interior
+ * camera): see [ScanResult]. [start] is already corrected to the phone's time zone; [name] is the clip's
+ * folder name (one folder per clip) or its time stamp as the dashcam wrote it.
  */
 data class Clip(val start: LocalDateTime, val front: Uri?, val interior: Uri?, val dirId: String, val name: String)
 
@@ -48,12 +50,14 @@ data class Trip(val clips: List<Clip>) {
 }
 
 const val GAP_MINUTES = 3L
-private val FOLDER_NAME = Regex("""^\d{12}$""")
-private val STAMP = DateTimeFormatter.ofPattern("yyMMddHHmmss")
+private val NAME_STAMP = DateTimeFormatter.ofPattern("yyyyMMddHHmmss")
+
+/** Trips found on the card, and which camera fills each of the two video slots on this card. */
+data class ScanResult(val trips: List<Trip>, val main: CamRole, val second: CamRole?)
 
 /**
- * Reads the card through the Storage Access Framework. The card is only read.
- * Layout: <card>/NORMAL/<yyMMddHHmmss>/<yyMMddHHmmss>_FR.MP4 and ..._IN.MP4
+ * Reads the card through the Storage Access Framework, following a [DashcamProfile]. The card is only read.
+ * STZ-DR900 example: <card>/NORMAL/<yyMMddHHmmss>/<yyMMddHHmmss>_FR.MP4 and ..._IN.MP4
  */
 class CardScanner(private val context: Context) {
 
@@ -82,67 +86,123 @@ class CardScanner(private val context: Context) {
         return out
     }
 
-    /** True if the chosen folder looks like the dashcam card (has a NORMAL folder). */
-    suspend fun looksLikeCard(tree: Uri): Boolean = withContext(Dispatchers.IO) {
-        runCatching {
-            val rootId = DocumentsContract.getTreeDocumentId(tree)
-            list(tree, rootId).any { it.isDir && it.name.equals(Source.NORMAL.folder, true) }
-        }.getOrDefault(false)
+    /** Finds a folder by a path like "DCIM/Movie" (any letter case), or null. */
+    private fun resolve(tree: Uri, rootId: String, path: String): Doc? {
+        var cur = Doc(rootId, "", isDir = true)
+        for (part in path.split('/').filter { it.isNotEmpty() }) {
+            cur = list(tree, cur.id).firstOrNull { it.isDir && it.name.equals(part, true) } ?: return null
+        }
+        return cur
     }
 
-    /** Returns all trips in [source], newest first. */
-    suspend fun scan(tree: Uri, source: Source, clock: DashcamClock): List<Trip> = withContext(Dispatchers.IO) {
+    /**
+     * The profile that fits the card: [chosen] if it fits, otherwise (when [chosen] is null = auto-detect)
+     * the first of [profiles] whose folders exist and whose clip names match. Null if none fits.
+     */
+    suspend fun detect(tree: Uri, profiles: List<DashcamProfile>, chosen: DashcamProfile?): DashcamProfile? =
+        withContext(Dispatchers.IO) {
+            val rootId = runCatching { DocumentsContract.getTreeDocumentId(tree) }.getOrNull() ?: return@withContext null
+            (if (chosen != null) listOf(chosen) else profiles).firstOrNull { p -> runCatching { fits(tree, rootId, p) }.getOrDefault(false) }
+        }
+
+    private fun fits(tree: Uri, rootId: String, p: DashcamProfile): Boolean {
+        if (p.detect.any { resolve(tree, rootId, it) == null }) return false
+        // An empty card still counts; otherwise at least one recording must be named the way this camera names them.
+        val folders = p.sources.values.flatten().mapNotNull { resolve(tree, rootId, it) }
+        if (folders.isEmpty()) return false
+        val names = folders.flatMap { f -> list(tree, f.id).take(40).filter { it.isDir == p.folderPerClip }.map { it.name } }
+        return names.isEmpty() || names.any { p.timeOf(it) != null }
+    }
+
+    /** One recording slot before time-zone correction, with every file the camera wrote for it. */
+    private class RawClip(val stamped: LocalDateTime, val name: String, val dirId: String) {
+        val files = mutableMapOf<CamRole, Doc>()
+        var listFailed = false
+    }
+
+    /** All recording slots in [source]'s folders, oldest first. */
+    private suspend fun rawClips(tree: Uri, profile: DashcamProfile, source: Source): List<RawClip> {
         val rootId = DocumentsContract.getTreeDocumentId(tree)
-        val folder = list(tree, rootId).firstOrNull { it.isDir && it.name.equals(source.folder, true) }
-            ?: return@withContext emptyList()
-
-        val clipDirs = list(tree, folder.id).filter { it.isDir && FOLDER_NAME.matches(it.name) }
-
-        // Listing each clip folder is one query; run a few at a time to keep USB readers fast.
-        val gate = Semaphore(6)
-        val clips = coroutineScope {
-            clipDirs.map { dir ->
-                async {
-                    gate.withPermit {
-                        val stamped = runCatching { LocalDateTime.parse(dir.name, STAMP) }.getOrNull()
-                            ?: return@withPermit null
-                        // Convert from the dashcam's clock to this phone's local time.
-                        val start = clock.zone?.let {
-                            stamped.atZone(it).withZoneSameInstant(ZoneId.systemDefault()).toLocalDateTime()
-                        } ?: stamped
-                        var front: Uri? = null
-                        var interior: Uri? = null
-                        for (f in list(tree, dir.id)) {
-                            if (f.isDir) continue
-                            val n = f.name.uppercase()
-                            if (!n.endsWith(".MP4")) continue
-                            val uri = DocumentsContract.buildDocumentUriUsingTree(tree, f.id)
-                            when {
-                                n.endsWith("_FR.MP4") -> front = uri
-                                n.endsWith("_IN.MP4") -> interior = uri
+        val folders = profile.sources[source].orEmpty().mapNotNull { resolve(tree, rootId, it) }
+        val out = mutableListOf<RawClip>()
+        for (folder in folders) {
+            val entries = list(tree, folder.id)
+            if (profile.folderPerClip) {
+                // Listing each clip folder is one query; run a few at a time to keep USB readers fast.
+                val gate = Semaphore(6)
+                out += coroutineScope {
+                    entries.filter { it.isDir }.mapNotNull { dir -> profile.timeOf(dir.name)?.let { dir to it } }.map { (dir, t) ->
+                        async {
+                            gate.withPermit {
+                                val raw = RawClip(t, dir.name, dir.id)
+                                val files = runCatching { list(tree, dir.id) }.getOrNull()
+                                if (files == null) raw.listFailed = true
+                                files.orEmpty().filter { !it.isDir }.forEach { f -> profile.roleOf(f.name)?.let { raw.files.putIfAbsent(it, f) } }
+                                raw
                             }
                         }
-                        if (front == null && interior == null) null else Clip(start, front, interior, dir.id, dir.name)
-                    }
+                    }.awaitAll()
                 }
-            }.awaitAll().filterNotNull()
+            } else {
+                // All cameras' files side by side: group them by the time in their names.
+                val byTime = linkedMapOf<LocalDateTime, RawClip>()
+                for (f in entries) {
+                    if (f.isDir) continue
+                    val t = profile.timeOf(f.name) ?: continue
+                    val role = profile.roleOf(f.name) ?: continue
+                    byTime.getOrPut(t) { RawClip(t, t.format(NAME_STAMP), folder.id) }.files.putIfAbsent(role, f)
+                }
+                out += byTime.values
+            }
         }
-        groupIntoTrips(clips.sortedBy { it.start }).reversed()
+        return out.sortedBy { it.stamped }
+    }
+
+    /** Which cameras fill the two video slots, from the cameras actually found on the card. */
+    private fun slots(raw: List<RawClip>): Pair<CamRole, CamRole?> {
+        val seen = raw.flatMap { it.files.keys }.toSet()
+        val main = when {
+            CamRole.FRONT in seen || seen.isEmpty() -> CamRole.FRONT
+            CamRole.REAR in seen -> CamRole.REAR
+            else -> CamRole.INTERIOR
+        }
+        val second = listOf(CamRole.INTERIOR, CamRole.REAR).firstOrNull { it in seen && it != main }
+        return main to second
+    }
+
+    /** Returns all trips in [source], newest first, and which cameras the card has. */
+    suspend fun scan(tree: Uri, profile: DashcamProfile, source: Source, clock: DashcamClock): ScanResult = withContext(Dispatchers.IO) {
+        val raw = rawClips(tree, profile, source)
+        val (main, second) = slots(raw)
+        val clips = raw.mapNotNull { r ->
+            val front = r.files[main]?.let { DocumentsContract.buildDocumentUriUsingTree(tree, it.id) }
+            val inner = second?.let { r.files[it] }?.let { DocumentsContract.buildDocumentUriUsingTree(tree, it.id) }
+            if (front == null && inner == null) return@mapNotNull null
+            // Convert from the dashcam's clock to this phone's local time.
+            val start = clock.zone?.let {
+                r.stamped.atZone(it).withZoneSameInstant(ZoneId.systemDefault()).toLocalDateTime()
+            } ?: r.stamped
+            Clip(start, front, inner, r.dirId, r.name)
+        }
+        ScanResult(groupIntoTrips(clips.sortedBy { it.start }).reversed(), main, second)
     }
 
     private val thumbs = android.util.LruCache<String, Bitmap>(80)
 
     /**
-     * The dashcam's own still for a clip (in <clip>/.INFO/<clip>_FR.JPG), or a frame from the video
-     * if that's missing. Small, cached, and null if neither can be read.
+     * A small still for a clip: the dashcam's own (DR900: <clip>/.INFO/<clip>_FR.JPG) when the profile has them,
+     * else a frame from the video. Cached, and null if neither can be read.
      */
-    suspend fun thumbnail(tree: Uri, clip: Clip, front: Boolean): Bitmap? = withContext(Dispatchers.IO) {
+    suspend fun thumbnail(tree: Uri, profile: DashcamProfile?, clip: Clip, front: Boolean): Bitmap? = withContext(Dispatchers.IO) {
         val key = clip.name + front
         thumbs.get(key)?.let { return@withContext it }
-        val suffix = if (front) "_FR.JPG" else "_IN.JPG"
         val bmp = runCatching {
+            if (profile?.infoThumbnails != true) return@runCatching null
+            val videoName = (if (front) clip.front else clip.interior)?.let { DocumentsContract.getDocumentId(it).substringAfterLast('/') }
+                ?: return@runCatching null
+            val stem = videoName.substringBeforeLast('.').uppercase()
             val info = list(tree, clip.dirId).firstOrNull { it.isDir && it.name.equals(".INFO", true) }
-            val jpg = info?.let { list(tree, it.id).firstOrNull { f -> f.name.uppercase().endsWith(suffix) } }
+            val jpg = info?.let { list(tree, it.id).firstOrNull { f -> f.name.uppercase() == "$stem.JPG" } }
             jpg?.let {
                 val uri = DocumentsContract.buildDocumentUriUsingTree(tree, it.id)
                 context.contentResolver.openInputStream(uri)?.use { s ->
@@ -161,10 +221,33 @@ class CardScanner(private val context: Context) {
     }
 
     /**
+     * The card's folder and file names (no contents), up to 3 levels deep, for someone adding support for an
+     * unknown dashcam. Never includes what's inside files, so no video and no GPS positions.
+     */
+    suspend fun describeLayout(tree: Uri): String = withContext(Dispatchers.IO) {
+        val sb = StringBuilder()
+        fun walk(id: String, depth: Int) {
+            val kids = runCatching { list(tree, id) }.getOrNull() ?: run { sb.append("  ".repeat(depth)).append("(unreadable)\n"); return }
+            val sorted = kids.filterNot { it.name.equals("System Volume Information", true) || it.name.equals("LOST.DIR", true) }
+                .sortedWith(compareBy({ !it.isDir }, { it.name.uppercase() }))
+            val shown = if (sorted.size > 14) sorted.take(6) + sorted.takeLast(4) else sorted
+            for ((i, d) in shown.withIndex()) {
+                if (sorted.size > 14 && i == 6) sb.append("  ".repeat(depth)).append("… ${sorted.size - 10} more …\n")
+                sb.append("  ".repeat(depth)).append(d.name)
+                if (d.isDir) sb.append("/") else d.size?.let { sb.append("  (${it / 1024} KB)") }
+                sb.append("\n")
+                if (d.isDir && depth < 3) walk(d.id, depth + 1)
+            }
+        }
+        runCatching { walk(DocumentsContract.getTreeDocumentId(tree), 0) }
+        sb.toString()
+    }
+
+    /**
      * Quick health check of the card: capacity/free space, recovered fragments in LOST.DIR, and
      * damaged-looking clips in [source]. Read-only, runs on IO, never throws (unknowns degrade to 0/null).
      */
-    suspend fun health(tree: Uri, source: Source): CardHealth = withContext(Dispatchers.IO) {
+    suspend fun health(tree: Uri, profile: DashcamProfile, source: Source): CardHealth = withContext(Dispatchers.IO) {
         val rootId = runCatching { DocumentsContract.getTreeDocumentId(tree) }.getOrNull()
         val top = rootId?.let { id -> runCatching { list(tree, id) }.getOrNull() }.orEmpty()
 
@@ -179,35 +262,15 @@ class CardScanner(private val context: Context) {
         var unreadable = 0
         var sampleFileId: String? = null
         runCatching {
-            val folder = top.firstOrNull { it.isDir && it.name.equals(source.folder, true) }
-            if (folder != null) {
-                val clipDirs = list(tree, folder.id).filter { it.isDir && FOLDER_NAME.matches(it.name) }
-                // The newest clip may still be short (recording stopped mid-minute), so don't judge its size.
-                val newest = clipDirs.maxOfOrNull { it.name }
-                val gate = Semaphore(6)
-                // Per folder: Triple(incomplete?, tiny file count, a file id) or null if unreadable.
-                val results = coroutineScope {
-                    clipDirs.map { dir ->
-                        async {
-                            gate.withPermit {
-                                runCatching {
-                                    val files = list(tree, dir.id).filter { !it.isDir && it.name.uppercase().endsWith(".MP4") }
-                                    val hasFr = files.any { it.name.uppercase().endsWith("_FR.MP4") }
-                                    val hasIn = files.any { it.name.uppercase().endsWith("_IN.MP4") }
-                                    val small = if (dir.name == newest) 0
-                                    else files.count { f -> f.size != null && f.size < TINY_CLIP_BYTES }
-                                    Triple(hasFr != hasIn, small, files.firstOrNull()?.id)
-                                }.getOrNull()
-                            }
-                        }
-                    }.awaitAll()
-                }
-                for (r in results) {
-                    if (r == null) { unreadable++; continue }
-                    if (r.first) incomplete++
-                    tiny += r.second
-                    if (sampleFileId == null) sampleFileId = r.third
-                }
+            val raw = rawClips(tree, profile, source)
+            val (main, second) = slots(raw)
+            // The newest clip may still be short (recording stopped mid-minute), so don't judge its size.
+            val newest = raw.lastOrNull()
+            for (r in raw) {
+                if (r.listFailed) { unreadable++; continue }
+                if (second != null && (main in r.files) != (second in r.files)) incomplete++
+                if (r !== newest) tiny += r.files.values.count { f -> f.size != null && f.size < TINY_CLIP_BYTES }
+                if (sampleFileId == null) sampleFileId = r.files.values.firstOrNull()?.id
             }
         }
 
@@ -269,12 +332,16 @@ class CardScanner(private val context: Context) {
      * <card>/NMEA/<SOURCE>/<clip>/<clip>.NMEA (folder name = clip name; nearest within ±30 s as a fallback).
      * Runs on IO, never throws, cached; returns [TripSpeed.EMPTY] if there is no GPS data.
      */
-    suspend fun speed(tree: Uri, source: Source, trip: Trip): TripSpeed = withContext(Dispatchers.IO) {
-        if (trip.clips.isEmpty()) return@withContext TripSpeed.EMPTY
-        val key = "$tree|${source.name}|${trip.start}|${trip.clips.size}"
+    suspend fun speed(tree: Uri, profile: DashcamProfile, source: Source, trip: Trip): TripSpeed = withContext(Dispatchers.IO) {
+        if (trip.clips.isEmpty() || !profile.hasGps) return@withContext TripSpeed.EMPTY
+        val key = "$tree|${profile.id}|${source.name}|${trip.start}|${trip.clips.size}"
         speeds.get(key)?.let { return@withContext it }
         try {
-            val samples = loadSpeedSamples(tree, source, trip)
+            val samples = when (profile.gps) {
+                GpsKind.NMEA_FOLDER -> loadSpeedSamples(tree, profile, source, trip)
+                GpsKind.NOVATEK -> loadEmbeddedSamples(trip)
+                GpsKind.NONE -> emptyList()
+            }
             TripSpeed(samples, detectEvents(samples)).also { speeds.put(key, it) }
         } catch (e: kotlin.coroutines.cancellation.CancellationException) {
             throw e
@@ -283,24 +350,44 @@ class CardScanner(private val context: Context) {
         }
     }
 
-    private suspend fun loadSpeedSamples(tree: Uri, source: Source, trip: Trip): List<SpeedSample> {
+    /** GPS embedded in each clip's main-camera MP4 (Novatek "freeGPS"). */
+    private suspend fun loadEmbeddedSamples(trip: Trip): List<SpeedSample> {
+        val gate = Semaphore(2)
+        val perClip = coroutineScope {
+            trip.clips.map { clip ->
+                async {
+                    gate.withPermit {
+                        val uri = clip.front ?: clip.interior ?: return@withPermit emptyList<SpeedSample>()
+                        val offsetMs = Duration.between(trip.start, clip.start).toMillis()
+                        runCatching {
+                            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                                java.io.FileInputStream(pfd.fileDescriptor).channel.use { ch ->
+                                    fixesToSamples(readFreeGps(ch), offsetMs)
+                                }
+                            }
+                        }.getOrNull().orEmpty()
+                    }
+                }
+            }.awaitAll()
+        }
+        return mergeClipSamples(perClip)
+    }
+
+    private suspend fun loadSpeedSamples(tree: Uri, profile: DashcamProfile, source: Source, trip: Trip): List<SpeedSample> {
         val rootId = DocumentsContract.getTreeDocumentId(tree)
-        val nmea = list(tree, rootId).firstOrNull { it.isDir && it.name.equals(NMEA_FOLDER, true) }
-            ?: return emptyList()
-        val srcDir = list(tree, nmea.id).firstOrNull { it.isDir && it.name.equals(source.folder, true) }
-            ?: return emptyList()
-        // Entries named <yyMMddHHmmss>... : normally one folder per clip, but accept loose files too.
+        // NMEA/<same folder name as the recordings>, e.g. NMEA/NORMAL.
+        val srcName = profile.sources[source]?.firstOrNull()?.substringAfterLast('/') ?: return emptyList()
+        val srcDir = resolve(tree, rootId, "${profile.nmeaFolder}/$srcName") ?: return emptyList()
+        // Entries named like the clips: normally one folder per clip, but accept loose files too.
         val byStamp: Map<String, List<Doc>> = list(tree, srcDir.id)
-            .mapNotNull { d -> d.name.take(12).takeIf { FOLDER_NAME.matches(it) }?.let { it to d } }
+            .mapNotNull { d -> d.name.substringBefore('.').takeIf { profile.timeOf(it) != null }?.let { it to d } }
             .groupBy({ it.first }, { it.second })
         if (byStamp.isEmpty()) return emptyList()
-        val stampTimes = byStamp.keys.mapNotNull { k ->
-            runCatching { LocalDateTime.parse(k, STAMP) }.getOrNull()?.let { k to it }
-        }
+        val stampTimes = byStamp.keys.mapNotNull { k -> profile.timeOf(k)?.let { k to it } }
 
         fun docsFor(clip: Clip): List<Doc>? {
             byStamp[clip.name]?.let { return it }
-            val t = runCatching { LocalDateTime.parse(clip.name, STAMP) }.getOrNull() ?: return null
+            val t = profile.timeOf(clip.name) ?: return null
             val nearest = stampTimes.minByOrNull { abs(Duration.between(t, it.second).seconds) } ?: return null
             if (abs(Duration.between(t, nearest.second).seconds) > NMEA_MATCH_SECONDS) return null
             return byStamp[nearest.first]
@@ -367,8 +454,6 @@ class CardScanner(private val context: Context) {
         }
     }.getOrNull()
 }
-
-private const val NMEA_FOLDER = "NMEA"
 
 /** A clip with no NMEA folder of its own may use the nearest one whose name is within this many seconds. */
 private const val NMEA_MATCH_SECONDS = 30L

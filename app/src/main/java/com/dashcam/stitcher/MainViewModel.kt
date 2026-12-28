@@ -25,6 +25,11 @@ val Trip.lengthMs: Long get() = Duration.between(start, end).toMillis()
 
 data class UiState(
     val cardUri: Uri? = null,
+    val dashcamChoice: String? = null,        // profile id, or null = auto-detect
+    val profiles: List<DashcamProfile> = emptyList(),
+    val profile: DashcamProfile? = null,      // the one in use for this card (null = not recognised yet)
+    val mainCam: CamRole = CamRole.FRONT,     // what the first video slot holds on this card
+    val secondCam: CamRole? = CamRole.INTERIOR, // the second slot (null = single-camera card)
     val scanning: Boolean = false,
     val message: String? = null,
     val source: Source = Source.NORMAL,
@@ -45,13 +50,28 @@ data class UiState(
     val marksOnSingle: Boolean = false,
     val hudDial: Boolean = true,      // video HUD parts, all on by default
     val hudGraph: Boolean = true,
-    val hudCircle: Boolean = true,  // also draw marks on front/interior-only videos (slower)
+    val hudCircle: Boolean = true,
+    val hudClock: Boolean = true,  // also draw marks on front/interior-only videos (slower)
     val showHistory: Boolean = false,
     val drivers: Map<String, Driver> = emptyMap(),   // who drove, by the trip's first clip name
     val showProgress: Boolean = false,
     val progress: List<Session>? = null,             // null while loading
     val progressFilter: Driver? = null,
 ) {
+    /** Driving review only when it's switched on and this dashcam records GPS. */
+    val review: Boolean get() = drivingReview && profile?.hasGps != false
+
+    /** The videos this card can make: one camera only → just that one. */
+    val availableOutputs: List<Output> get() = if (secondCam == null) listOf(Output.FRONT) else Output.entries
+    /** What Make will produce. A single-camera card always makes its one video. */
+    val activeOutputs: Set<Output> get() = if (secondCam == null) setOf(Output.FRONT) else outputs.intersect(availableOutputs.toSet())
+
+    fun outputLabel(o: Output): String = when (o) {
+        Output.FRONT -> "${mainCam.label} camera"
+        Output.INTERIOR -> "${(secondCam ?: CamRole.INTERIOR).label} camera"
+        Output.BOTH -> "Both cameras together"
+    }
+
     val tripsOnDate: List<Trip> get() = trips.filter { it.start.toLocalDate() == date }.sortedBy { it.start }
     val datesWithTrips: Set<LocalDate> get() = trips.map { it.start.toLocalDate() }.toSet()
 
@@ -66,6 +86,7 @@ data class UiState(
     val spaceNeededBytes: Long
         get() {
             val mb = 1024L * 1024
+            val outputs = activeOutputs
             val front = Output.FRONT in outputs || Output.BOTH in outputs
             val inside = Output.INTERIOR in outputs || Output.BOTH in outputs
             // Copies are made one trip at a time, so only the biggest trip's copies count.
@@ -108,9 +129,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private val prefs = app.getSharedPreferences("settings", 0)
     private val scanner = CardScanner(app)
+    private val profiles = DashcamProfile.loadAll(app)
     private val _ui = MutableStateFlow(
         UiState(
             cardUri = prefs.getString("card", null)?.let(Uri::parse),
+            profiles = profiles,
+            dashcamChoice = prefs.getString("dashcam", null)?.takeIf { id -> profiles.any { it.id == id } },
             layout = enumPref("layout", Layout.PIP),
             quality = enumPref("quality", Quality.FULL),
             pipCorner = enumPref("pipCorner", PipCorner.BOTTOM_RIGHT),
@@ -121,6 +145,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             hudDial = prefs.getBoolean("hudDial", true),
             hudGraph = prefs.getBoolean("hudGraph", true),
             hudCircle = prefs.getBoolean("hudCircle", true),
+            hudClock = prefs.getBoolean("hudClock", true),
             drivers = prefs.getStringSet("drivers", emptySet())!!.mapNotNull { e ->
                 val (name, d) = e.split('|').takeIf { it.size == 2 } ?: return@mapNotNull null
                 runCatching { name to Driver.valueOf(d) }.getOrNull()
@@ -143,7 +168,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun thumbnail(clip: Clip, front: Boolean): Bitmap? {
         val uri = _ui.value.cardUri ?: return null
-        return scanner.thumbnail(uri, clip, front)
+        return scanner.thumbnail(uri, _ui.value.profile, clip, front)
     }
 
     fun onCardPicked(uri: Uri) {
@@ -152,12 +177,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             runCatching {
                 app.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            if (!scanner.looksLikeCard(uri)) {
-                _ui.update { it.copy(message = "That folder doesn't look like the dashcam card. Pick the card itself (the top folder that contains NORMAL).") }
-                return@launch
-            }
             prefs.edit { putString("card", uri.toString()) }
-            _ui.update { it.copy(cardUri = uri, message = null) }
+            _ui.update { it.copy(cardUri = uri, profile = null, message = null) }
             rescan(selectLatest = true)
         }
     }
@@ -165,6 +186,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun setSource(source: Source) {
         _ui.update { it.copy(source = source) }
         rescan(selectLatest = true)
+    }
+
+    /** Which dashcam the card is from: a profile id, or null to detect it from the card. */
+    fun setDashcam(id: String?) {
+        prefs.edit { if (id == null) remove("dashcam") else putString("dashcam", id) }
+        _ui.update { it.copy(dashcamChoice = id, profile = null) }
+        rescan(selectLatest = true)
+    }
+
+    /** The card's folder and file names only, to share when asking for a new dashcam to be supported. */
+    suspend fun cardLayoutText(): String {
+        val s = _ui.value
+        val uri = s.cardUri ?: return "No card chosen."
+        val app = getApplication<Application>()
+        val version = runCatching { app.packageManager.getPackageInfo(app.packageName, 0).versionName }.getOrNull()
+        return buildString {
+            append("Dashcam Stitcher $version card layout\n")
+            append("Dashcam in use: ${s.profile?.name ?: "not recognised"}\n")
+            append("Folder and file names only (no videos, no GPS data).\n\n")
+            append(scanner.describeLayout(uri))
+        }
     }
 
     fun setClock(clock: DashcamClock) {
@@ -177,11 +219,38 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val uri = _ui.value.cardUri ?: return
         viewModelScope.launch {
             _ui.update { it.copy(scanning = true, message = null, health = null) }
-            val result = runCatching { scanner.scan(uri, _ui.value.source, _ui.value.clock) }
+            // Work out which dashcam this card is from (once per card, or after the choice changes).
+            var profile = _ui.value.profile
+            if (profile == null) {
+                val chosen = profiles.firstOrNull { it.id == _ui.value.dashcamChoice }
+                profile = scanner.detect(uri, profiles, chosen)
+                if (profile == null) {
+                    val what = chosen?.let { "a ${it.name} card" } ?: "a dashcam card the app knows"
+                    _ui.update {
+                        it.copy(scanning = false, trips = emptyList(), profile = null,
+                            message = "This doesn't look like $what. Pick the card's top folder, or choose your dashcam " +
+                                "under Dashcam. If yours isn't listed, tap Dashcam → Share card layout so support can be added.")
+                    }
+                    return@launch
+                }
+                val p = profile
+                _ui.update { s ->
+                    s.copy(
+                        profile = p,
+                        source = if (s.source in p.sources) s.source else Source.NORMAL,
+                        // Use the camera's usual clock time zone until the user picks one.
+                        clock = if (prefs.contains("clock")) s.clock else p.clock ?: DashcamClock.PHONE,
+                    )
+                }
+            }
+            val p = profile
+            val result = runCatching { scanner.scan(uri, p, _ui.value.source, _ui.value.clock) }
             _ui.update { s ->
                 result.fold(
-                    onSuccess = { trips ->
+                    onSuccess = { scan ->
+                        val trips = scan.trips
                         val next = s.copy(scanning = false, trips = trips, trims = emptyMap(),
+                            mainCam = scan.main, secondCam = scan.second,
                             message = if (trips.isEmpty()) "No ${s.source.label.lowercase()} recordings on the card." else null)
                         if (selectLatest || s.date == null) next.withLatest() else next
                     },
@@ -194,7 +263,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // Health check after the trips are showing, so it never holds them up.
             if (result.isSuccess) {
                 val source = _ui.value.source
-                val health = scanner.health(uri, source)
+                val health = scanner.health(uri, p, source)
                 _ui.update { if (it.cardUri == uri && it.source == source) it.copy(health = health) else it }
             }
         }
@@ -260,9 +329,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         prefs.edit { putBoolean("drivingReview", on) }
     }
 
-    fun setHud(dial: Boolean = _ui.value.hudDial, graph: Boolean = _ui.value.hudGraph, circle: Boolean = _ui.value.hudCircle) {
-        _ui.update { it.copy(hudDial = dial, hudGraph = graph, hudCircle = circle) }
-        prefs.edit { putBoolean("hudDial", dial); putBoolean("hudGraph", graph); putBoolean("hudCircle", circle) }
+    fun setHud(
+        dial: Boolean = _ui.value.hudDial, graph: Boolean = _ui.value.hudGraph,
+        circle: Boolean = _ui.value.hudCircle, clock: Boolean = _ui.value.hudClock,
+    ) {
+        _ui.update { it.copy(hudDial = dial, hudGraph = graph, hudCircle = circle, hudClock = clock) }
+        prefs.edit { putBoolean("hudDial", dial); putBoolean("hudGraph", graph); putBoolean("hudCircle", circle); putBoolean("hudClock", clock) }
     }
 
     fun setMarksOnSingle(on: Boolean) {
@@ -273,9 +345,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** GPS speed and driving events for a trip, or null when the review is switched off. */
     suspend fun speed(trip: Trip): TripSpeed? {
         val s = _ui.value
-        if (!s.drivingReview) return null
+        if (!s.review) return null
         val uri = s.cardUri ?: return null
-        return scanner.speed(uri, s.source, trip)
+        val p = s.profile ?: return null
+        return scanner.speed(uri, p, s.source, trip)
     }
 
     /** Remembers who was driving a trip (null = not set). Keyed by the first clip's name, which never changes. */
@@ -296,8 +369,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val s = _ui.value
             val uri = s.cardUri ?: return@launch _ui.update { it.copy(progress = emptyList()) }
+            val p = s.profile ?: return@launch _ui.update { it.copy(progress = emptyList()) }
             val sessions = s.trips.mapNotNull { trip ->
-                val score = scoreTrip(scanner.speed(uri, s.source, trip)) ?: return@mapNotNull null
+                val score = scoreTrip(scanner.speed(uri, p, s.source, trip)) ?: return@mapNotNull null
                 Session(trip, score, s.drivers[trip.clips.first().name])
             }
             _ui.update { it.copy(progress = sessions) }
@@ -327,16 +401,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun export() = viewModelScope.launch {
         val s = _ui.value
-        if (s.segments.isEmpty() || s.outputs.isEmpty()) return@launch
-        val outputs = Output.entries.filter { it in s.outputs }
+        if (s.segments.isEmpty() || s.activeOutputs.isEmpty()) return@launch
+        val outputs = Output.entries.filter { it in s.activeOutputs }
         val day = DateTimeFormatter.ofPattern("yyyy-MM-dd HHmm")
         val hm = DateTimeFormatter.ofPattern("HHmm")
         val hms = DateTimeFormatter.ofPattern("HHmmss")
         // One set of videos per trip: smaller files, and one problem trip can't spoil the rest.
         val requests = s.segments.map { seg ->
             val trip = s.tripsOnDate.firstOrNull { seg.clips.first() in it.clips }
-            val marks = trip?.let { speed(it) }?.takeIf { it.hasData }?.takeIf { s.hudDial || s.hudGraph || s.hudCircle }
-                ?.let { DrivingMarks(it, s.speedUnit, s.hudDial, s.hudGraph, s.hudCircle, trip.start) }
+            val marks = trip?.let { speed(it) }?.takeIf { it.hasData }?.takeIf { s.hudDial || s.hudGraph || s.hudCircle || s.hudClock }
+                ?.let { DrivingMarks(it, s.speedUnit, s.hudDial, s.hudGraph, s.hudCircle, trip.start, s.hudClock) }
             val trimmed = seg.firstStartMs > 0 || seg.lastEndMs != null
             val title = if (trimmed) seg.from.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HHmmss")) + "-" + seg.to.format(hms)
             else seg.from.format(day) + "-" + seg.to.format(hm)
@@ -353,6 +427,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 tripStart = trip?.start,
                 marks = marks,
                 marksOnSingle = s.marksOnSingle,
+                mainLabel = s.mainCam.label,
+                secondLabel = (s.secondCam ?: CamRole.INTERIOR).label,
             )
         }
         ExportManager.start(getApplication(), requests)

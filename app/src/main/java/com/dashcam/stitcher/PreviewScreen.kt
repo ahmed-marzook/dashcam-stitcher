@@ -80,6 +80,8 @@ fun PreviewScreen(
     onClose: () -> Unit,
     speed: TripSpeed? = null,
     unit: SpeedUnit = SpeedUnit.MPH,
+    mainLabel: String = "Front camera",
+    secondLabel: String? = "Interior camera",   // null = single-camera dashcam
 ) {
     BackHandler(onBack = onClose)
     val context = LocalContext.current
@@ -159,8 +161,8 @@ fun PreviewScreen(
             }
 
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                    listOf(true to "Front camera", false to "Interior camera").forEachIndexed { i, (isFront, label) ->
+                if (secondLabel != null) SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                    listOf(true to mainLabel, false to secondLabel).forEachIndexed { i, (isFront, label) ->
                         SegmentedButton(
                             selected = front == isFront,
                             onClick = { front = isFront },

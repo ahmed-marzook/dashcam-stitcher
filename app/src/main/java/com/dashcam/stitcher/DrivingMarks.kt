@@ -13,6 +13,8 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.BitmapOverlay
 import androidx.media3.effect.OverlayEffect
 import android.graphics.DashPathEffect
+import android.graphics.LinearGradient
+import android.graphics.Shader
 import android.graphics.Path
 import android.graphics.SweepGradient
 import androidx.media3.common.OverlaySettings
@@ -35,6 +37,7 @@ data class DrivingMarks(
     val graph: Boolean = true,
     val circle: Boolean = true,
     val tripStart: java.time.LocalDateTime? = null,
+    val clock: Boolean = true,   // date and time (in the phone's time zone)
 )
 
 /**
@@ -56,10 +59,11 @@ private val ACCEL = Color.rgb(0xFF, 0xA9, 0x4D)
 private val LINE = Color.rgb(0xFF, 0xD5, 0x4F)
 private val BLUE = Color.rgb(0x3D, 0x8B, 0xFF)
 private val CLOCK = DateTimeFormatter.ofPattern("HH:mm:ss")
+private val DATE_TIME = DateTimeFormatter.ofPattern("EEE d MMM · HH:mm:ss")
 
 /**
- * A slim, see-through HUD along the bottom of the picture, just above the dashcam's own
- * date/speed line: a speed dial (left), a rolling 60-second speed graph with pins at harsh
+ * A slim, see-through HUD low along the bottom of the picture (over the dashcam's own
+ * date/speed line): a speed dial (left), a rolling 60-second speed graph with pins at harsh
  * braking / hard acceleration (middle) and a G-force circle (right). Each part can be off.
  * Keeps clear of a picture-in-picture box in a bottom corner ([avoidCorner], [pipFraction]).
  */
@@ -69,6 +73,8 @@ class DrivingMarksOverlay(
     private val pieces: List<TimePiece>,
     private val avoidCorner: PipCorner?,
     private val pipFraction: Float = 0.3f,
+    /** Stacked combined video: the bottom is the second camera, so sit right down near the bottom edge. */
+    private val nearBottom: Boolean = false,
 ) : BitmapOverlay() {
 
     private var bitmap: Bitmap? = null
@@ -135,11 +141,12 @@ class DrivingMarksOverlay(
         bitmap?.recycle()
         // Designed for 1920 x 1080; never below 60 % so it stays readable in 480p copies.
         k = maxOf(0.6f, min(videoSize.width / 1920f, videoSize.height / 1080f))
-        stripH = (170 * k).roundToInt().coerceAtMost(videoSize.height / 3)
+        stripH = (178 * k).roundToInt().coerceAtMost(videoSize.height / 3)
         bitmap = Bitmap.createBitmap(videoSize.width, stripH, Bitmap.Config.ARGB_8888)
         canvas = Canvas(bitmap!!)
-        // Bottom edge of the strip sits just above the dashcam's own date/speed line.
-        val bottomGap = 100 * k
+        // Sits low, near the bottom edge (over the dashcam's own date/speed line, which the HUD mostly
+        // replaces), so it covers as little of the road as possible. Stacked videos sit lowest.
+        val bottomGap = 0f  // right at the bottom: the dashcam's own text there matters less than the HUD
         settings = StaticOverlaySettings.Builder()
             .setOverlayFrameAnchor(0f, -1f)
             .setBackgroundFrameAnchor(0f, -1f + 2f * bottomGap / videoSize.height)
@@ -186,17 +193,26 @@ class DrivingMarksOverlay(
         return bmp
     }
 
-    private fun draw(c: Canvas, w: Float, h: Float, t: Long) {
+    private fun draw(c: Canvas, w: Float, fullH: Float, t: Long) {
         val margin = 40 * k
         val gap = 24 * k
         // Usable width, keeping clear of a picture-in-picture box in a bottom corner.
         var left = margin
         var right = w - margin
+        var bandL = 0f
+        var bandR = w
         when (avoidCorner) {
-            PipCorner.BOTTOM_RIGHT -> right = w * (0.98f - pipFraction) - gap
-            PipCorner.BOTTOM_LEFT -> left = w * (0.02f + pipFraction) + gap
+            PipCorner.BOTTOM_RIGHT -> { right = w * (0.98f - pipFraction) - gap; bandR = w * (0.98f - pipFraction) }
+            PipCorner.BOTTOM_LEFT -> { left = w * (0.02f + pipFraction) + gap; bandL = w * (0.02f + pipFraction) }
             else -> {}
         }
+        // A soft dark band along the very bottom hides the dashcam's own date/speed text, which would
+        // otherwise show through the see-through panels. Fades out upwards so there's no hard edge.
+        val bandTop = fullH - 74 * k
+        fill.shader = LinearGradient(0f, bandTop, 0f, fullH, Color.argb(0, 0, 0, 0), Color.argb(215, 0, 0, 0), Shader.TileMode.CLAMP)
+        c.drawRect(bandL, bandTop, bandR, fullH, fill)
+        fill.shader = null
+        val h = fullH - 8 * k  // panels keep a small gap from the bottom edge
         val dialD = h
         val circleD = h * 0.92f
         val speed = interp(vArr, t)
@@ -208,13 +224,25 @@ class DrivingMarksOverlay(
             drawCircle(c, right - circleD / 2, h / 2, circleD / 2, t)
             right -= circleD + gap
         }
+        val dateTime = marks.tripStart?.takeIf { marks.clock }?.plusNanos(t * 1_000_000)?.format(DATE_TIME)
         if (marks.graph && right - left > 200 * k) {
             // Don't let the graph sprawl across the whole road on wide frames.
             val maxW = 760 * k
             val gw = min(right - left, maxW)
             val gx = if (right - left > maxW) (left + right - gw) / 2 else left
             val gh = h * 0.86f
-            drawGraph(c, RectF(gx, (h - gh) / 2, gx + gw, (h + gh) / 2), t)
+            drawGraph(c, RectF(gx, (h - gh) / 2, gx + gw, (h + gh) / 2), t, dateTime)
+        } else if (dateTime != null && right - left > 160 * k) {
+            // No graph: the date and time on their own small see-through pill.
+            bold.textSize = 22 * k
+            bold.textAlign = Paint.Align.CENTER
+            bold.color = Color.WHITE
+            val tw = bold.measureText(dateTime) + 32 * k
+            val cx = (left + right) / 2
+            fill.shader = null
+            fill.color = Color.argb(95, 0, 0, 0)
+            c.drawRoundRect(RectF(cx - tw / 2, h - 52 * k, cx + tw / 2, h - 10 * k), 12 * k, 12 * k, fill)
+            c.drawText(dateTime, cx, h - 23 * k, bold)
         }
     }
 
@@ -269,12 +297,12 @@ class DrivingMarksOverlay(
 
     // ---- Rolling speed graph ---------------------------------------------------------------------
 
-    private fun drawGraph(c: Canvas, box: RectF, t: Long) {
+    private fun drawGraph(c: Canvas, box: RectF, t: Long, dateTime: String?) {
         fill.shader = null
         fill.color = Color.argb(85, 0, 0, 0)
         val rr = 14 * k
         c.drawRoundRect(box, rr, rr, fill)
-        val plot = RectF(box.left + 40 * k, box.top + 30 * k, box.right - 16 * k, box.bottom - 24 * k)
+        val plot = RectF(box.left + 40 * k, box.top + (if (dateTime != null) 40 else 30) * k, box.right - 16 * k, box.bottom - 24 * k)
         val t0 = t - GRAPH_WINDOW_MS
         fun x(tt: Long) = plot.left + plot.width() * ((tt - t0).toFloat() / GRAPH_WINDOW_MS)
         fun y(mps: Double) = plot.bottom - plot.height() * ((mps * marks.unit.perMps) / graphMax).toFloat().coerceIn(0f, 1.05f)
@@ -349,6 +377,16 @@ class DrivingMarksOverlay(
             }
         }
 
+        // Date and time, top left; event labels keep clear of it.
+        var labelMinX = box.left + 12 * k
+        if (dateTime != null) {
+            bold.textSize = 17 * k
+            bold.textAlign = Paint.Align.LEFT
+            bold.color = Color.argb(235, 255, 255, 255)
+            c.drawText(dateTime, box.left + 14 * k, box.top + 22 * k, bold)
+            labelMinX = box.left + 14 * k + bold.measureText(dateTime) + 18 * k
+        }
+
         // Pin at the latest harsh braking / hard acceleration still on screen.
         val e = marks.speed.events.lastOrNull { it.startMs <= t && it.endMs + PIN_LINGER_MS >= t0 && it.startMs >= t0 - 5_000 }
         if (e != null) {
@@ -372,7 +410,7 @@ class DrivingMarksOverlay(
             regular.textAlign = Paint.Align.LEFT
             regular.color = Color.WHITE
             val tw = bold.measureText(e.kind.label) + regular.measureText(detail)
-            val lx = (ex + 8 * k).coerceAtMost(box.right - 12 * k - tw).coerceAtLeast(box.left + 12 * k)
+            val lx = (ex + 8 * k).coerceAtMost(box.right - 12 * k - tw).coerceAtLeast(labelMinX)
             val ly = box.top + 22 * k
             c.drawText(e.kind.label, lx, ly, bold)
             c.drawText(detail, lx + bold.measureText(e.kind.label), ly, regular)
@@ -435,7 +473,7 @@ class DrivingMarksOverlay(
     }
 
     companion object {
-        fun effect(marks: DrivingMarks, pieces: List<TimePiece>, avoidCorner: PipCorner?, pipFraction: Float = 0.3f) =
-            OverlayEffect(listOf(DrivingMarksOverlay(marks, pieces, avoidCorner, pipFraction)))
+        fun effect(marks: DrivingMarks, pieces: List<TimePiece>, avoidCorner: PipCorner?, pipFraction: Float = 0.3f, nearBottom: Boolean = false) =
+            OverlayEffect(listOf(DrivingMarksOverlay(marks, pieces, avoidCorner, pipFraction, nearBottom)))
     }
 }

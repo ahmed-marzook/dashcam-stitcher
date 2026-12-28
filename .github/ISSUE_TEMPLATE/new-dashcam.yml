@@ -1,0 +1,40 @@
+name: New dashcam
+description: Ask for support for a dashcam the app doesn't recognise yet
+title: "Dashcam: "
+labels: ["dashcam"]
+body:
+  - type: input
+    id: model
+    attributes:
+      label: Dashcam brand and model
+      placeholder: e.g. Vantrue N4 Pro
+    validations:
+      required: true
+  - type: dropdown
+    id: cameras
+    attributes:
+      label: Cameras
+      multiple: true
+      options: [Front, Rear, Interior]
+    validations:
+      required: true
+  - type: dropdown
+    id: gps
+    attributes:
+      label: Does it record GPS?
+      options: ["Yes", "No", "Not sure"]
+    validations:
+      required: true
+  - type: textarea
+    id: layout
+    attributes:
+      label: Card layout
+      description: In the app, tap Dashcam → Share card layout and paste it here. It lists folder and file names only (no videos, no GPS data).
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: Firmware version, what the clock is set to, and a link to a short sample clip if you're happy to share one. A sample clip can show number plates, faces and where you drive, so record it on a public road away from home, without sound.

@@ -163,7 +163,8 @@ class ExportService : Service() {
                     for (output in request.outputs) {
                         step++
                         val kind = when {
-                            output != Output.BOTH -> output.label
+                            output == Output.FRONT -> request.mainLabel
+                            output == Output.INTERIOR -> request.secondLabel
                             request.layout == Layout.PIP -> "Both"
                             else -> "Both ${request.layout.label.lowercase()}"
                         }
@@ -370,7 +371,8 @@ class ExportService : Service() {
         val offsets = clips.map { java.time.Duration.between(tripStart, it.start).toMillis() }
         val pieces = Compositions.timePieces(durations, offsets, request.firstStartMs, request.lastEndMs)
         val avoid = if (output == Output.BOTH && request.layout == Layout.PIP) request.pipCorner else null
-        return DrivingMarksOverlay.effect(marks, pieces, avoid, request.pipSize.fraction)
+        val stacked = output == Output.BOTH && request.layout == Layout.STACKED
+        return DrivingMarksOverlay.effect(marks, pieces, avoid, request.pipSize.fraction, nearBottom = stacked)
     }
 
     private suspend fun exportOne(request: ExportRequest, output: Output, file: File, onProgress: (Int?) -> Unit) {
@@ -400,7 +402,8 @@ class ExportService : Service() {
             Output.INTERIOR -> request.clips.any { it.interior != null }
             Output.BOTH -> request.clips.any { it.front != null && it.interior != null }
         }
-        if (!hasInput) error("No ${output.label.lowercase()} clips in this selection")
+        val what = when (output) { Output.FRONT -> request.mainLabel; Output.INTERIOR -> request.secondLabel; Output.BOTH -> "combined" }
+        if (!hasInput) error("No ${what.lowercase()} clips in this selection")
 
         // Small copies are always re-encoded, so there's no quick attempt.
         if (small) {
