@@ -57,7 +57,7 @@ object DriveDataFile {
                 val p = pieces[i]
                 val outStart = p.outStartUs / 1000
                 val outEnd = if (i < pieces.lastIndex) pieces[i + 1].outStartUs / 1000 else lengthMs
-                val v = outStart + (tripMs - p.tripStartMs)
+                val v = outStart + ((tripMs - p.tripStartMs) / p.rate).toLong()
                 if (tripMs >= p.tripStartMs && v < outEnd) return v
             }
             return null
@@ -66,7 +66,8 @@ object DriveDataFile {
         if (samples.isEmpty()) return null
         val events = speed.events.mapNotNull { e ->
             val a = toVideo(e.startMs) ?: return@mapNotNull null
-            e.copy(startMs = a, endMs = a + (e.endMs - e.startMs))
+            val b = toVideo(e.endMs) ?: (a + (e.endMs - e.startMs))
+            e.copy(startMs = a, endMs = maxOf(b, a + 1))
         }
         return DriveData(title, tripStart.plusNanos(pieces.first().tripStartMs * 1_000_000), lengthMs, TripSpeed(samples, events), driver)
     }

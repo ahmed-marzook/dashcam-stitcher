@@ -64,9 +64,10 @@ private const val METERS_PER_KM = 1000.0
 
 private const val HOW_SCORE_WORKS =
     "Every trip starts at 100. Each harsh brake costs 12 points (18 if very hard), each hard " +
-        "acceleration 8, scaled by distance so long drives aren't punished more than short ones " +
+        "acceleration or hard corner 8, scaled by distance so long drives aren't punished more than short ones " +
         "(trips under 10 miles count as 10). Trips under 1 mile aren't scored. Harsh braking = slowing " +
-        "at about 0.3 g or more for a second; hard acceleration = speeding up at about 0.28 g or more."
+        "at about 0.3 g or more for a second; hard acceleration = speeding up at about 0.28 g or more; " +
+        "hard cornering = turning hard enough to push sideways at about 0.35 g or more for a second."
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -215,6 +216,7 @@ private fun SummaryCard(sessions: List<Session>, unit: SpeedUnit) {
     val totalDrivingMs = sessions.sumOf { it.score.drivingMs }
     val brakes = sessions.sumOf { it.score.harshBrakes }
     val accels = sessions.sumOf { it.score.hardAccels }
+    val corners = sessions.sumOf { it.score.hardCorners }
     val distUnits = totalMeters / metersPerUnit
     fun rate(count: Int): Double = if (distUnits <= 0.0) 0.0 else count / distUnits * 10.0
 
@@ -253,6 +255,10 @@ private fun SummaryCard(sessions: List<Session>, unit: SpeedUnit) {
                 )
                 Text(
                     "${plural(accels, "hard acceleration", "hard accelerations")} (${fmt1(rate(accels))} $rateLabel)",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(
+                    "${plural(corners, "hard corner", "hard corners")} (${fmt1(rate(corners))} $rateLabel)",
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 if (trend != null) {
@@ -371,11 +377,12 @@ private fun SessionRow(session: Session, unit: SpeedUnit, onClick: () -> Unit) {
     } else {
         "${fmt1(score.distanceMeters / METERS_PER_KM)} km"
     }
-    val events = if (score.harshBrakes == 0 && score.hardAccels == 0) {
-        "No harsh braking or hard acceleration"
+    val events = if (score.harshBrakes == 0 && score.hardAccels == 0 && score.hardCorners == 0) {
+        "No harsh braking, hard acceleration or hard cornering"
     } else {
         "${plural(score.harshBrakes, "harsh brake", "harsh brakes")} · " +
-            plural(score.hardAccels, "hard acceleration", "hard accelerations")
+            plural(score.hardAccels, "hard acceleration", "hard accelerations") +
+            (if (score.hardCorners > 0) " · " + plural(score.hardCorners, "hard corner", "hard corners") else "")
     }
 
     Card(

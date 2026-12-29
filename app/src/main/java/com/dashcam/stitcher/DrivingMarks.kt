@@ -45,7 +45,16 @@ data class DrivingMarks(
  * the trip at [tripStartMs]. Built from the real clip lengths, so marks stay in sync
  * even though dashcam minutes are never exactly 60 s.
  */
-data class TimePiece(val outStartUs: Long, val tripStartMs: Long)
+data class TimePiece(val outStartUs: Long, val tripStartMs: Long, val rate: Float = 1f) {
+    /** Trip time shown at output time [outUs], for an output time within this piece. */
+    fun tripMsAt(outUs: Long): Long = tripStartMs + ((outUs - outStartUs) / 1000.0 * rate).toLong()
+}
+
+/** Trip time (ms) shown at output time [outUs], from the pieces of a made video. */
+fun List<TimePiece>.tripMsAt(outUs: Long): Long {
+    val p = lastOrNull { it.outStartUs <= outUs } ?: firstOrNull() ?: return outUs / 1000
+    return p.tripMsAt(outUs)
+}
 
 
 private const val G = 9.81
@@ -56,6 +65,7 @@ private const val PIN_LINGER_MS = 2_000L
 
 private val BRAKE = Color.rgb(0xFF, 0x5A, 0x4E)
 private val ACCEL = Color.rgb(0xFF, 0xA9, 0x4D)
+private val CORNER = Color.rgb(0xCE, 0x93, 0xD8)
 private val LINE = Color.rgb(0xFF, 0xD5, 0x4F)
 private val BLUE = Color.rgb(0x3D, 0x8B, 0xFF)
 private val CLOCK = DateTimeFormatter.ofPattern("HH:mm:ss")
@@ -157,9 +167,7 @@ class DrivingMarksOverlay(
     override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings = settings
 
     private fun tripMs(presentationTimeUs: Long): Long {
-        val p = pieces.lastOrNull { it.outStartUs <= presentationTimeUs } ?: pieces.firstOrNull()
-            ?: return presentationTimeUs / 1000
-        return p.tripStartMs + (presentationTimeUs - p.outStartUs) / 1000
+        return pieces.tripMsAt(presentationTimeUs)
     }
 
     /** Index i with tArr[i] <= t < tArr[i+1], or -1. */
@@ -392,7 +400,11 @@ class DrivingMarksOverlay(
         if (e != null) {
             val ex = x(max(e.startMs, t0))
             val ey = interp(vArr, e.startMs)?.let { y(it) } ?: plot.top
-            val colour = if (e.kind == EventKind.HARSH_BRAKING) BRAKE else ACCEL
+            val colour = when (e.kind) {
+                EventKind.HARSH_BRAKING -> BRAKE
+                EventKind.HARD_ACCELERATION -> ACCEL
+                EventKind.HARD_CORNERING -> CORNER
+            }
             stroke.strokeWidth = 2 * k
             stroke.color = Color.argb(200, 255, 255, 255)
             c.drawLine(ex, box.top + 24 * k, ex, ey, stroke)
@@ -402,7 +414,8 @@ class DrivingMarksOverlay(
             c.drawCircle(ex, ey, 3 * k, fill)
             val fromV = (e.fromMps * marks.unit.perMps).roundToInt()
             val toV = (e.toMps * marks.unit.perMps).roundToInt()
-            val detail = "  $fromV → $toV ${marks.unit.label}"
+            val detail = if (e.kind == EventKind.HARD_CORNERING) "  ${"%.2f".format(e.peakMps2 / 9.81)} g at $fromV ${marks.unit.label}"
+            else "  $fromV → $toV ${marks.unit.label}"
             bold.textSize = 17 * k
             bold.textAlign = Paint.Align.LEFT
             bold.color = colour

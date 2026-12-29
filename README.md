@@ -35,11 +35,15 @@ The app detects the dashcam from the card (or you can choose it under **Dashcam*
   - **Minimap:** the trip's route coloured by speed (blue slow → red fast), with a dot following the car, on a free [OpenStreetMap](https://www.openstreetmap.org/copyright) street map. It can also use a plain background with no download. By default it leaves out the first and last 400 m of each trip, so home isn't shown.
   - Front and interior videos are joined without re-encoding, so they're quick and lossless.
 - **Quality.** Full (original 1080p), Small (720p, about 20 MB a minute) or Smallest (480p, about 10 MB a minute).
+- **Playback.** Normal speed; **Speed up quiet parts** (steady cruising at 40 mph and up plays at 4×, everything else at normal speed); or a **Highlights reel** of about a minute, with driving events, turns and roundabouts at normal speed and the rest sped up. The on-screen display stays in sync either way.
+- **Sound.** Car sound, no sound, or your own music track (repeating) instead.
+- **Card plugged in.** When the card reader is plugged in, a notification offers to make today's trips with one tap, using your usual settings. The app also shows a "Today: N trips not made yet" banner. Can be turned off.
 - **Preview and trim.** Watch the whole trip, switch between cameras, and keep just part of it.
 - **Time zone fix.** For dashcams whose clock is set to another time zone (for example Japan time).
 - **Driving review**, from the dashcam's own GPS data:
   - Speed graph, in mph or km/h.
-  - Harsh braking and hard acceleration, marked on the graph and listed. Tap one to jump to that moment.
+  - Harsh braking, hard acceleration and hard cornering (0.35 g or more sideways for a second), marked on the graph and listed. Tap one to jump to that moment.
+  - **Turns and roundabouts**, found from the GPS heading (no map data needed): each one listed with the speed going in, the slowest point and the speed coming out, and which way she left a roundabout. Tap one to watch it. A sharp bend can show up as a turn.
   - A slim, see-through on-screen display along the bottom of exported videos:
     - a speed dial;
     - a rolling 60-second speed graph with pins at each event;
@@ -68,6 +72,7 @@ Every trip starts at 100. Each harsh brake costs 12 points (18 if very hard) and
 
 - **Harsh braking:** slowing at about 0.3 g or more for at least a second.
 - **Hard acceleration:** speeding up at about 0.28 g or more for at least a second.
+- **Hard cornering:** about 0.35 g or more sideways for at least a second (from GPS speed × how fast the heading changes). Costs the same as a hard acceleration.
 
 The thresholds are in `SpeedData.kt` and the weights in `DrivingScore.kt`.
 
@@ -86,6 +91,8 @@ The thresholds are in `SpeedData.kt` and the weights in `DrivingScore.kt`.
 | `CardScanner.kt` | Reads the card through the Storage Access Framework, following the profile: clips, trips, thumbnails, GPS, card health |
 | `NovatekGps.kt` | Reads GPS embedded in Novatek-based cameras' MP4s (VIOFO and others) |
 | `MiniMap.kt` | The minimap: OpenStreetMap tiles (cached), the speed-coloured route and the moving dot |
+| `VideoSpeed.kt` | Speed plans for the highlights reel and sped-up quiet parts |
+| `CardPlugReceiver.kt` | The "card plugged in" notification |
 | `DriveData.kt` | Driving data stored inside made videos, and videos opened from someone else |
 | `Exporter.kt` | Media3 compositions for each video type and layout |
 | `ExportService.kt` | Foreground service that copies the clips, runs the exports and saves them to Movies/Dashcam |

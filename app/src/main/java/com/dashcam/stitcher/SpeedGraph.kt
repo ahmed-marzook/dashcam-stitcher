@@ -47,11 +47,19 @@ import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
-/** Colour used for each kind of driving event: braking = red, acceleration = orange. */
+/** Colour used for each kind of driving event: braking = red, acceleration = orange, cornering = purple. */
 val EventKind.color: Color
     get() = when (this) {
         EventKind.HARSH_BRAKING -> Color(0xFFD32F2F)
         EventKind.HARD_ACCELERATION -> Color(0xFFF57C00)
+        EventKind.HARD_CORNERING -> Color(0xFF8E24AA)
+    }
+
+/** Colour for turn moments (review points, not faults): a calm blue-grey; roundabouts a little stronger. */
+val TurnKind.color: Color
+    get() = when (this) {
+        TurnKind.ROUNDABOUT -> Color(0xFF00897B)
+        else -> Color(0xFF607D8B)
     }
 
 /** Samples further apart than this are treated as a GPS gap and the line is broken. */
@@ -136,6 +144,7 @@ fun SpeedGraph(
             Column(horizontalAlignment = Alignment.End) {
                 LegendEntry(EventKind.HARSH_BRAKING)
                 LegendEntry(EventKind.HARD_ACCELERATION)
+                if (speed.events.any { it.kind == EventKind.HARD_CORNERING }) LegendEntry(EventKind.HARD_CORNERING)
             }
         }
         Canvas(
@@ -185,6 +194,19 @@ fun SpeedGraph(
                     drawText(layout, topLeft = Offset(2f, top))
                 }
                 g += 10.0
+            }
+
+            // Turns: small faint ticks at the bottom edge (review moments, not faults).
+            val tickH = 6.dp.toPx()
+            for (tn in speed.turns) {
+                val tx = xOf((tn.startMs + tn.endMs) / 2)
+                drawLine(
+                    tn.kind.color.copy(alpha = 0.55f),
+                    Offset(tx, h - tickH),
+                    Offset(tx, h),
+                    strokeWidth = 2.dp.toPx(),
+                    cap = StrokeCap.Round,
+                )
             }
 
             // Event bands with a marker at the top.
@@ -280,7 +302,7 @@ fun DrivingEventList(
         )
         if (events.isEmpty()) {
             Text(
-                "No harsh braking or hard acceleration – smooth driving!",
+                "No harsh braking, hard acceleration or hard cornering – smooth driving!",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(vertical = 6.dp),
@@ -291,7 +313,14 @@ fun DrivingEventList(
             val from = (e.fromMps * unit.perMps).roundToInt()
             val to = (e.toMps * unit.perMps).roundToInt()
             val secs = (e.endMs - e.startMs).coerceAtLeast(0L) / 1000.0
-            val detail = String.format(Locale.getDefault(), "%d → %d %s in %.1f s", from, to, unit.label, secs)
+            val detail = if (e.kind == EventKind.HARD_CORNERING) {
+                String.format(
+                    Locale.getDefault(), "%.2f g sideways at %d %s, for %.1f s",
+                    e.peakMps2 / 9.81, ((e.fromMps + e.toMps) / 2 * unit.perMps).roundToInt(), unit.label, secs,
+                )
+            } else {
+                String.format(Locale.getDefault(), "%d → %d %s in %.1f s", from, to, unit.label, secs)
+            }
             val clock = tripStart.plus(Duration.ofMillis(e.startMs)).format(CLOCK)
             Row(
                 modifier = Modifier
@@ -304,6 +333,72 @@ fun DrivingEventList(
                 Box(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
                     Text(e.kind.label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Text(
+                        detail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Text(clock, style = MaterialTheme.typography.labelMedium)
+            }
+        }
+    }
+}
+
+/** Which way a roundabout was left, from its net heading change, e.g. "straight on". */
+private fun roundaboutExit(degrees: Double): String = when {
+    degrees < -45 -> "turned left"
+    degrees <= 45 -> "straight on"
+    degrees <= 135 -> "turned right"
+    else -> "went back"
+}
+
+/**
+ * Plain (non-lazy) list of turns, roundabouts and U-turns with the speed going in, the slowest point and
+ * the speed coming out, e.g. "Roundabout · in at 18 mph, slowest 12 mph, out at 20 mph". These are moments
+ * to review, not faults. Tapping one seeks to 3 s before it starts. Safe inside a scrolling Column.
+ */
+@Composable
+fun TurnList(
+    turns: List<Turn>,
+    unit: SpeedUnit,
+    tripStart: LocalDateTime,
+    onSeek: (Long) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier = modifier.fillMaxWidth()) {
+        val rb = turns.count { it.kind == TurnKind.ROUNDABOUT }
+        Text(
+            if (rb > 0) "Turns & roundabouts (${turns.size})" else "Turns (${turns.size})",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+        )
+        if (turns.isEmpty()) {
+            Text(
+                "No turns or roundabouts found in the GPS heading.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(vertical = 6.dp),
+            )
+            return@Column
+        }
+        for (tn in turns.sortedBy { it.startMs }) {
+            fun sp(mps: Double) = (mps * unit.perMps).roundToInt()
+            val title = if (tn.kind == TurnKind.ROUNDABOUT) "${tn.kind.label} · ${roundaboutExit(tn.degrees)}" else tn.kind.label
+            val detail = "in at ${sp(tn.entryMps)} ${unit.label}, slowest ${sp(tn.minMps)} ${unit.label}, " +
+                "out at ${sp(tn.exitMps)} ${unit.label}"
+            val clock = tripStart.plus(Duration.ofMillis(tn.startMs)).format(CLOCK)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(role = Role.Button) { onSeek((tn.startMs - 3000L).coerceAtLeast(0L)) }
+                    .padding(vertical = 8.dp, horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.size(10.dp).background(tn.kind.color, CircleShape))
+                Box(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                     Text(
                         detail,
                         style = MaterialTheme.typography.bodySmall,

@@ -17,16 +17,19 @@ data class TripScore(
     val hardAccels: Int,
     val strongBrakes: Int,      // harsh brakes with peakMps2 >= 4.0
     val topMps: Double,         // speed.maxMps
+    val hardCorners: Int = 0,   // hard cornering events (sideways ≥ ≈0.35 g for 1 s)
 )
 
 // ---- How the score works --------------------------------------------------------------------------
 // Every trip starts at 100. Each harsh brake costs 12 points, plus 6 more if it was very hard (≥ 4 m/s²),
-// and each hard acceleration costs 8. The total is divided by (miles / 10), so the score reflects events
+// and each hard acceleration or hard corner costs 8. The total is divided by (miles / 10), so the score reflects events
 // per 10 miles and long drives aren't punished more than short ones; trips under 10 miles count as 10 so
 // one event on a short trip isn't magnified. Trips under 1 mile aren't scored. Result is clamped 0..100.
 
 private const val HARSH_BRAKE_PENALTY = 12.0
 private const val HARD_ACCEL_PENALTY = 8.0
+/** Hard cornering weighs the same as hard acceleration. */
+private const val HARD_CORNER_PENALTY = 8.0
 /** Extra penalty for a very hard brake (on top of [HARSH_BRAKE_PENALTY]). */
 private const val STRONG_BRAKE_PENALTY = 6.0
 /** A harsh brake at or above this peak deceleration (≈0.4 g) is "very hard". */
@@ -64,6 +67,7 @@ fun scoreTrip(speed: TripSpeed): TripScore? {
     val harshBrakes = brakes.size
     val strongBrakes = brakes.count { it.peakMps2 >= STRONG_BRAKE_MPS2 }
     val hardAccels = speed.events.count { it.kind == EventKind.HARD_ACCELERATION }
+    val hardCorners = speed.events.count { it.kind == EventKind.HARD_CORNERING }
 
     val miles = meters / METERS_PER_MILE
     val score: Int? = if (miles < MIN_SCORED_MILES) {
@@ -71,6 +75,7 @@ fun scoreTrip(speed: TripSpeed): TripScore? {
     } else {
         val penalty = HARSH_BRAKE_PENALTY * harshBrakes +
             HARD_ACCEL_PENALTY * hardAccels +
+            HARD_CORNER_PENALTY * hardCorners +
             STRONG_BRAKE_PENALTY * strongBrakes
         val scale = max(miles / SCORE_PER_MILES, MIN_DISTANCE_FACTOR)
         (100.0 - penalty / scale).roundToInt().coerceIn(0, 100)
@@ -85,6 +90,7 @@ fun scoreTrip(speed: TripSpeed): TripScore? {
         hardAccels = hardAccels,
         strongBrakes = strongBrakes,
         topMps = speed.maxMps,
+        hardCorners = hardCorners,
     )
 }
 

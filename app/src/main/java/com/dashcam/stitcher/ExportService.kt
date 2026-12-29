@@ -171,7 +171,11 @@ class ExportService : Service() {
                             request.layout == Layout.PIP -> "Both"
                             else -> "Both ${request.layout.label.lowercase()}"
                         }
-                        val small = request.quality.suffix
+                        val small = request.quality.suffix + when (request.speedMode) {
+                            SpeedMode.NORMAL -> ""
+                            SpeedMode.QUIET_FAST -> " sped up"
+                            SpeedMode.HIGHLIGHTS -> " highlights"
+                        }
                         val name = "Dashcam ${request.title} $kind$small.mp4"
                         val label = "${request.title} $kind$small"
                         val thisStep = step
@@ -361,8 +365,10 @@ class ExportService : Service() {
         else -> request.clips.filter { it.front != null && it.interior != null }
     }
 
-    /** Where each clip lands in [output]'s video, for lining up speed data. Null without a trip start. */
-    private suspend fun piecesFor(request: ExportRequest, output: Output): List<TimePiece>? {
+    /** Where each clip lands in [output]'s video (and the speed plan), for lining up speed data. Null without a trip start. */
+    private class Timeline(val pieces: List<TimePiece>, val timing: Timing?)
+
+    private suspend fun timelineFor(request: ExportRequest, output: Output): Timeline? {
         val tripStart = request.tripStart ?: return null
         val clips = clipsFor(request, output).takeIf { it.isNotEmpty() } ?: return null
         val both = output == Output.BOTH && !mapOnly(request, output)
@@ -374,7 +380,16 @@ class ExportService : Service() {
             }
         }
         val offsets = clips.map { java.time.Duration.between(tripStart, it.start).toMillis() }
-        return Compositions.timePieces(durations, offsets, request.firstStartMs, request.lastEndMs)
+        if (request.speedMode == SpeedMode.NORMAL) {
+            return Timeline(Compositions.timePieces(durations, offsets, request.firstStartMs, request.lastEndMs), null)
+        }
+        val speed = request.speed ?: request.marks?.speed ?: request.map?.speed
+        val from = offsets.first() + request.firstStartMs
+        val to = offsets.last() + (request.lastEndMs ?: durations.last())
+        val keep = speed?.turns.orEmpty().map { it.startMs..it.endMs }
+        val plan = VideoSpeed.plan(request.speedMode, speed, keep, from, to)
+        val pieces = VideoSpeed.pieces(plan, durations, offsets, request.firstStartMs, request.lastEndMs)
+        return Timeline(pieces, Timing(plan, offsets))
     }
 
     /**
@@ -405,14 +420,15 @@ class ExportService : Service() {
         return RectF(x, y, x + bw, y + bh)
     }
 
-    private class Overlays(val effect: androidx.media3.common.Effect?, val pieces: List<TimePiece>?, val mapMissing: Boolean)
+    private class Overlays(val effect: androidx.media3.common.Effect?, val pieces: List<TimePiece>?, val mapMissing: Boolean, val timing: Timing?)
 
     /**
      * The on-screen display and minimap for [output]. Combined and small videos are re-made anyway, so they
      * always get the display; single-camera full-quality ones only when asked (it makes them slower).
      */
     private suspend fun overlays(request: ExportRequest, output: Output, small: Boolean): Overlays {
-        val pieces = piecesFor(request, output)
+        val timeline = timelineFor(request, output)
+        val pieces = timeline?.pieces
         val list = mutableListOf<androidx.media3.effect.TextureOverlay>()
         val mapOnly = mapOnly(request, output)
         val marks = request.marks?.takeIf { it.speed.hasData }
@@ -439,7 +455,7 @@ class ExportService : Service() {
             val stacked = output == Output.BOTH && request.layout == Layout.STACKED
             list += DrivingMarksOverlay(marks, pieces, avoid, request.pipSize.fraction, stacked)
         }
-        return Overlays(if (list.isEmpty()) null else OverlayEffect(list), pieces, mapMissing)
+        return Overlays(if (list.isEmpty()) null else OverlayEffect(list), pieces, mapMissing, timeline?.timing)
     }
 
     /** Adds the speed data to the finished video so it can be opened in the app on another phone. */
@@ -464,17 +480,20 @@ class ExportService : Service() {
         val prepared = overlays(request, output, small)
         if (mapOnly && prepared.mapMissing) error("No GPS positions in this trip to draw the map")
         val overlay = prepared.effect
+        val timing = prepared.timing
+        // The highlights reel runs many times faster than real time: no car sound (music still plays).
+        val sound = if (request.speedMode == SpeedMode.HIGHLIGHTS) request.soundPlan.copy(keepCar = false) else request.soundPlan
         suspend fun build(fast: Boolean): Composition = when {
             output == Output.FRONT -> Compositions.singleCamera(
-                request.clips.mapNotNull { it.front }, fast, request.firstStartMs, request.lastEndMs, smallHeight, overlay, request.mirrorMain)
+                request.clips.mapNotNull { it.front }, fast, request.firstStartMs, request.lastEndMs, smallHeight, overlay, request.mirrorMain, sound, timing)
             output == Output.INTERIOR -> Compositions.singleCamera(
-                request.clips.mapNotNull { it.interior }, fast, request.firstStartMs, request.lastEndMs, smallHeight, overlay, request.mirrorSecond)
+                request.clips.mapNotNull { it.interior }, fast, request.firstStartMs, request.lastEndMs, smallHeight, overlay, request.mirrorSecond, sound, timing)
             mapOnly && request.layout == Layout.PIP -> Compositions.singleCamera(
                 request.clips.mapNotNull { it.front }, false, request.firstStartMs, request.lastEndMs,
-                smallHeight ?: Compositions.sizeOf(this, request.clips.firstNotNullOf { it.front })?.height, overlay, request.mirrorMain)
+                smallHeight ?: Compositions.sizeOf(this, request.clips.firstNotNullOf { it.front })?.height, overlay, request.mirrorMain, sound, timing)
             mapOnly -> Compositions.withBlank(
                 this, request.clips.mapNotNull { it.front }, request.layout, fast, request.firstStartMs, request.lastEndMs,
-                smallHeight, overlay, request.mirrorMain)
+                smallHeight, overlay, request.mirrorMain, sound, timing)
             else -> Compositions.bothCameras(
                 this,
                 request.clips.mapNotNull { c -> if (c.front != null && c.interior != null) c.front to c.interior else null },
@@ -488,6 +507,8 @@ class ExportService : Service() {
                 overlay = overlay,
                 mirrorFront = request.mirrorMain,
                 mirrorInterior = request.mirrorSecond,
+                sound = sound,
+                timing = timing,
             )
         }
 

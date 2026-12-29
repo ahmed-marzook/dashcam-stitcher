@@ -123,6 +123,12 @@ class MainActivity : ComponentActivity() {
 
     /** A video opened with (or shared to) the app: show its driving review. */
     private fun openFrom(intent: android.content.Intent?) {
+        if (intent?.getBooleanExtra(CardPlugReceiver.EXTRA_MAKE_TODAY, false) == true) {
+            intent.removeExtra(CardPlugReceiver.EXTRA_MAKE_TODAY)
+            getSystemService(android.app.NotificationManager::class.java).cancel(CardPlugReceiver.NOTIFICATION_ID)
+            androidx.lifecycle.ViewModelProvider(this)[MainViewModel::class.java].makeTodayWhenReady()
+            return
+        }
         val uri = when (intent?.action) {
             android.content.Intent.ACTION_VIEW -> intent.data
             android.content.Intent.ACTION_SEND ->
@@ -149,6 +155,9 @@ private fun App(vm: MainViewModel = viewModel()) {
     }
     val pickVideo = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) vm.openSharedVideo(uri)
+    }
+    val pickMusic = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.setMusic(uri)
     }
 
     // Keep the screen on while a video is being made.
@@ -245,6 +254,22 @@ private fun App(vm: MainViewModel = viewModel()) {
                 ExportState.Idle -> {}
             }
 
+            // ---- Today's trips not made yet ----
+            if (export !is ExportState.Running && ui.todayUnmade.isNotEmpty() && !ui.scanning) {
+                item {
+                    val n = ui.todayUnmade.size
+                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
+                        Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Today: $n trip${if (n == 1) "" else "s"} not made yet", Modifier.weight(1f))
+                            Button(onClick = {
+                                if (Build.VERSION.SDK_INT >= 33) askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                vm.makeToday()
+                            }) { Text("Make ${if (n == 1) "it" else "them"}") }
+                        }
+                    }
+                }
+            }
+
             // ---- Card ----
             item {
                 Section("SD card") {
@@ -331,6 +356,8 @@ private fun App(vm: MainViewModel = viewModel()) {
                                 Text("Date")
                             }
                         }
+                        SwitchRow("Offer to make today's trips when the card is plugged in",
+                            "Shows a notification: one tap makes today's trips with these settings.", ui.offerOnPlug) { vm.setOfferOnPlug(it) }
                         if (ui.review) {
                             OutlinedButton(
                                 onClick = vm::openProgress,
@@ -424,6 +451,42 @@ private fun App(vm: MainViewModel = viewModel()) {
                                     modifier = Modifier.padding(top = 8.dp),
                                 )
                                 LayoutPicker(ui.layout, vm::setLayout, ui.pipCorner, ui.pipSize, vm::setPipCorner, vm::setPipSize)
+                            }
+                            Text("Playback", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 12.dp))
+                            androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                SpeedMode.entries.forEach { m ->
+                                    FilterChip(selected = ui.speedMode == m, onClick = { vm.setSpeedMode(m) }, label = { Text(m.label) })
+                                }
+                            }
+                            Text(
+                                when (ui.speedMode) {
+                                    SpeedMode.NORMAL -> "The whole trip at normal speed."
+                                    SpeedMode.QUIET_FAST -> "Steady cruising (40 mph and up, nothing happening) plays at 4×. Turns, roundabouts and driving events stay at normal speed."
+                                    SpeedMode.HIGHLIGHTS -> "About a minute long: driving events, turns and roundabouts at normal speed, the rest sped up. No car sound."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text("Sound", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 12.dp))
+                            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(top = 4.dp)) {
+                                Sound.entries.forEachIndexed { i, snd ->
+                                    SegmentedButton(
+                                        selected = ui.sound == snd,
+                                        onClick = { if (snd == Sound.MUSIC && ui.music == null) pickMusic.launch(arrayOf("audio/*")) else vm.setSound(snd) },
+                                        shape = SegmentedButtonDefaults.itemShape(i, Sound.entries.size),
+                                    ) { Text(snd.label, maxLines = 1) }
+                                }
+                            }
+                            if (ui.sound == Sound.MUSIC) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        "Plays ${ui.musicName ?: "your music"} (repeating) instead of the car's sound.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TextButton(onClick = { pickMusic.launch(arrayOf("audio/*")) }) { Text("Change") }
+                                }
                             }
                             Text("Quality", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 12.dp))
                             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(top = 4.dp)) {
@@ -744,6 +807,8 @@ private fun TripRow(
             speed?.takeIf { it.hasData }?.let { sp ->
                 val brakes = sp.events.count { it.kind == EventKind.HARSH_BRAKING }
                 val accels = sp.events.count { it.kind == EventKind.HARD_ACCELERATION }
+                val corners = sp.events.count { it.kind == EventKind.HARD_CORNERING }
+                val roundabouts = sp.turns.count { it.kind == TurnKind.ROUNDABOUT }
                 scoreTrip(sp)?.takeIf { it.score != null }?.let { sc ->
                     Text(
                         "Score ${sc.score} · ${sc.rating}",
@@ -756,10 +821,13 @@ private fun TripRow(
                     "Top ${unit.format(sp.maxMps)}" +
                         (if (brakes > 0) " · $brakes harsh brake${if (brakes == 1) "" else "s"}" else "") +
                         (if (accels > 0) " · $accels hard accel." else "") +
-                        (if (brakes + accels == 0) " · smooth" else ""),
+                        (if (corners > 0) " · $corners hard corner${if (corners == 1) "" else "s"}" else "") +
+                        (if (brakes + accels + corners == 0) " · smooth" else "") +
+                        (if (roundabouts > 0) " · $roundabouts roundabout${if (roundabouts == 1) "" else "s"}" else ""),
                     style = MaterialTheme.typography.bodySmall,
                     color = if (brakes > 0) EventKind.HARSH_BRAKING.color
                     else if (accels > 0) EventKind.HARD_ACCELERATION.color
+                    else if (corners > 0) EventKind.HARD_CORNERING.color
                     else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }

@@ -634,9 +634,7 @@ class MiniMapOverlay(
     override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings = settings
 
     private fun tripMs(presentationTimeUs: Long): Long {
-        val p = pieces.lastOrNull { it.outStartUs <= presentationTimeUs } ?: pieces.firstOrNull()
-            ?: return presentationTimeUs / 1000
-        return p.tripStartMs + (presentationTimeUs - p.outStartUs) / 1000
+        return pieces.tripMsAt(presentationTimeUs)
     }
 
     override fun getBitmap(presentationTimeUs: Long): Bitmap {

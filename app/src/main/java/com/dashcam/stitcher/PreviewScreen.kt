@@ -205,6 +205,9 @@ fun PreviewScreen(
                     )
                     if (speed.hasData) {
                         DrivingEventList(speed.events, unit, trip.start, onSeek = { seekTo(it); player.play() })
+                        if (speed.turns.isNotEmpty()) {
+                            TurnList(speed.turns, unit, trip.start, onSeek = { seekTo(it); player.play() })
+                        }
                     }
                 }
 

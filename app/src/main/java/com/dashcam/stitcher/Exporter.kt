@@ -89,7 +89,35 @@ data class ExportRequest(
     val mirrorSecond: Boolean = false,
     val driver: Driver? = null,          // who drove, stored in the video with the driving data
     val speed: TripSpeed? = null,        // stored in the video so it can be opened in the app elsewhere
-)
+    val sound: Sound = Sound.CAR,
+    val music: Uri? = null,              // for Sound.MUSIC
+    val speedMode: SpeedMode = SpeedMode.NORMAL,
+) {
+    val soundPlan: SoundPlan
+        get() = when (sound) {
+            Sound.CAR -> SoundPlan.CAR
+            Sound.MUTE -> SoundPlan(keepCar = false)
+            Sound.MUSIC -> SoundPlan(keepCar = false, music = music)
+        }
+}
+
+/**
+ * Playback speed over the video: the [plan] in trip time, and each clip's start within the trip
+ * ([offsetsMs], in the same order as the clips given to the composition).
+ */
+data class Timing(val plan: List<SpeedStretch>, val offsetsMs: List<Long>) {
+    val changesSpeed: Boolean get() = VideoSpeed.maxRate(plan) > 1f
+    fun provider(index: Int, startMs: Long, endMs: Long?) =
+        if (changesSpeed) VideoSpeed.providerFor(plan, offsetsMs[index], startMs, endMs) else null
+}
+
+/** What the finished video sounds like. */
+enum class Sound(val label: String) { CAR("Car sound"), MUTE("No sound"), MUSIC("Music") }
+
+/** Sound for one composition: the car's own sound, and/or a music track looped under the whole video. */
+data class SoundPlan(val keepCar: Boolean = true, val music: Uri? = null) {
+    companion object { val CAR = SoundPlan() }
+}
 
 /**
  * The minimap in the combined video. With [withCamera] false the map takes the second camera's place;
@@ -107,9 +135,24 @@ data class MapOptions(
 @OptIn(UnstableApi::class)
 object Compositions {
 
+    /** Track types for the sequence that carries the car's sound. */
+    private fun mainTracks(sound: SoundPlan) =
+        if (sound.keepCar) setOf(C.TRACK_TYPE_AUDIO, C.TRACK_TYPE_VIDEO) else setOf(C.TRACK_TYPE_VIDEO)
+
+    /** A music track that loops for the whole video, or null. */
+    private fun musicSequence(sound: SoundPlan): EditedMediaItemSequence? = sound.music?.let { uri ->
+        EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_AUDIO))
+            .addItem(EditedMediaItem.Builder(MediaItem.fromUri(uri)).setRemoveVideo(true).build())
+            .setIsLooping(true)
+            .build()
+    }
+
     private val MIRROR: Effect = androidx.media3.effect.ScaleAndRotateTransformation.Builder().setScale(-1f, 1f).build()
 
-    private fun item(uri: Uri, startMs: Long = 0, endMs: Long? = null, removeAudio: Boolean = false, mirror: Boolean = false): EditedMediaItem {
+    private fun item(
+        uri: Uri, startMs: Long = 0, endMs: Long? = null, removeAudio: Boolean = false, mirror: Boolean = false,
+        speed: androidx.media3.common.audio.SpeedProvider? = null,
+    ): EditedMediaItem {
         val media = MediaItem.Builder().setUri(uri).apply {
             if (startMs > 0 || endMs != null) {
                 setClippingConfiguration(
@@ -120,14 +163,16 @@ object Compositions {
                 )
             }
         }.build()
-        return EditedMediaItem.Builder(media).setRemoveAudio(removeAudio)
+        return EditedMediaItem.Builder(media).withSpeed(speed).setRemoveAudio(removeAudio)
             .apply { if (mirror) setEffects(Effects(emptyList(), listOf(MIRROR))) }
             .build()
     }
 
     /** Shrinks the finished picture to [height] pixels tall (keeping its shape), then adds [overlay]. */
-    private fun Composition.Builder.small(height: Int?, overlay: Effect? = null): Composition.Builder = apply {
-        val video = listOfNotNull(height?.let { Presentation.createForHeight(it) }, overlay)
+    private fun Composition.Builder.small(height: Int?, overlay: Effect? = null, timing: Timing? = null): Composition.Builder = apply {
+        // Sped-up parts would hand the encoder hundreds of frames a second: keep about 30.
+        val drop = if (timing?.changesSpeed == true) androidx.media3.effect.FrameDropEffect.createDefaultFrameDropEffect(30f) else null
+        val video = listOfNotNull(drop, height?.let { Presentation.createForHeight(it) }, overlay)
         if (video.isNotEmpty()) setEffects(Effects(emptyList(), video))
     }
 
@@ -173,23 +218,21 @@ object Compositions {
     /** Joins one camera's clips, without re-encoding when [transmux] is true. */
     fun singleCamera(
         uris: List<Uri>, transmux: Boolean, firstStartMs: Long, lastEndMs: Long?, smallHeight: Int?,
-        overlay: Effect? = null, mirror: Boolean = false,
+        overlay: Effect? = null, mirror: Boolean = false, sound: SoundPlan = SoundPlan.CAR, timing: Timing? = null,
     ): Composition {
         val items = uris.mapIndexed { i, uri ->
-            item(
-                uri,
-                startMs = if (i == 0) firstStartMs else 0,
-                endMs = if (i == uris.lastIndex) lastEndMs else null,
-                mirror = mirror,
-            )
+            val start = if (i == 0) firstStartMs else 0
+            val end = if (i == uris.lastIndex) lastEndMs else null
+            item(uri, start, end, removeAudio = !sound.keepCar, mirror = mirror, speed = timing?.provider(i, start, end))
         }
-        val seq = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_AUDIO, C.TRACK_TYPE_VIDEO))
+        val fixed = timing?.changesSpeed != true
+        val seq = EditedMediaItemSequence.Builder(mainTracks(sound))
             .addItems(items)
             .build()
-        return Composition.Builder(seq)
-            .setTransmuxVideo(transmux && smallHeight == null && overlay == null && !mirror)
-            .setTransmuxAudio(transmux && smallHeight == null)
-            .small(smallHeight, overlay)
+        return Composition.Builder(listOfNotNull(seq, musicSequence(sound)))
+            .setTransmuxVideo(transmux && fixed && smallHeight == null && overlay == null && !mirror)
+            .setTransmuxAudio(transmux && fixed && smallHeight == null && sound.keepCar && sound.music == null)
+            .small(smallHeight, overlay, null)
             .build()
     }
 
@@ -210,6 +253,8 @@ object Compositions {
         overlay: Effect? = null,
         mirrorFront: Boolean = false,
         mirrorInterior: Boolean = false,
+        sound: SoundPlan = SoundPlan.CAR,
+        timing: Timing? = null,
     ): Composition = withContext(Dispatchers.IO) {
         val frontItems = mutableListOf<EditedMediaItem>()
         val interiorItems = mutableListOf<EditedMediaItem>()
@@ -223,21 +268,23 @@ object Compositions {
             var end = minOf(f.durationMs, i.durationMs).takeIf { it > 0 }
             if (index == pairs.lastIndex && lastEndMs != null) end = end?.let { minOf(it, lastEndMs) } ?: lastEndMs
             val start = if (index == 0) firstStartMs else 0
-            frontItems += item(front, start, end, mirror = mirrorFront)
-            interiorItems += item(interior, start, end, removeAudio = true, mirror = mirrorInterior)
+            // Both cameras get the same speed changes so they stay in step.
+            val p = timing?.provider(index, start, end)
+            frontItems += item(front, start, end, removeAudio = !sound.keepCar, mirror = mirrorFront, speed = p)
+            interiorItems += item(interior, start, end, removeAudio = true, mirror = mirrorInterior, speed = p)
         }
         // Input 0 is drawn on top and sets the frame timing; input 1 is underneath.
         val interiorSeq = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_VIDEO))
             .addItems(interiorItems).build()
-        val frontSeq = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_AUDIO, C.TRACK_TYPE_VIDEO))
+        val frontSeq = EditedMediaItemSequence.Builder(mainTracks(sound))
             .addItems(frontItems).build()
         val settings = LayoutSettings(
             layout, frontSize ?: Size(1920, 1080), interiorSize ?: Size(1920, 1080),
             pipCorner, pipSize,
         )
-        Composition.Builder(interiorSeq, frontSeq)
+        Composition.Builder(listOfNotNull(interiorSeq, frontSeq, musicSequence(sound)))
             .setVideoCompositorSettings(settings)
-            .setTransmuxAudio(transmuxAudio && smallHeight == null)
+            .setTransmuxAudio(transmuxAudio && timing?.changesSpeed != true && smallHeight == null && sound.keepCar && sound.music == null)
             .small(
                 // With marks but no shrinking, still add a same-size resize before the marks:
                 // without it the front picture showed up inside the interior box (seen on the emulator).
@@ -247,6 +294,7 @@ object Compositions {
                     Layout.STACKED -> smallHeight          // e.g. 640 x 720
                 },
                 overlay,
+                timing,
             )
             .build()
     }
@@ -265,6 +313,8 @@ object Compositions {
         smallHeight: Int?,
         overlay: Effect?,
         mirror: Boolean,
+        sound: SoundPlan = SoundPlan.CAR,
+        timing: Timing? = null,
     ): Composition = withContext(Dispatchers.IO) {
         var size: Size? = null
         var totalMs = 0L
@@ -274,24 +324,27 @@ object Compositions {
             var end = f.durationMs.takeIf { it > 0 } ?: 60_000L
             if (index == uris.lastIndex && lastEndMs != null) end = minOf(end, lastEndMs)
             val start = if (index == 0) firstStartMs else 0
-            totalMs += (end - start).coerceAtLeast(0)
-            item(uri, start, end, mirror = mirror)
+            val p = timing?.provider(index, start, end)
+            // The still must last exactly as long as the (possibly sped-up) video.
+            totalMs += VideoSpeed.clipOutputUs(p, (end - start).coerceAtLeast(0)) / 1000
+            item(uri, start, end, removeAudio = !sound.keepCar, mirror = mirror, speed = p)
         }
         val cam = size ?: Size(1920, 1080)
         val blank = EditedMediaItem.Builder(
             MediaItem.Builder().setUri(blankImage(context, cam)).setImageDurationMs(totalMs.coerceAtLeast(1)).build()
         ).setFrameRate(30).build()
         val blankSeq = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_VIDEO)).addItem(blank).build()
-        val mainSeq = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_AUDIO, C.TRACK_TYPE_VIDEO)).addItems(items).build()
+        val mainSeq = EditedMediaItemSequence.Builder(mainTracks(sound)).addItems(items).build()
         // The camera is input 0 here so it sets the frame timing; the still is input 1.
         val settings = LayoutSettings(layout, cam, cam, mainFirst = true)
-        Composition.Builder(mainSeq, blankSeq)
+        Composition.Builder(listOfNotNull(mainSeq, blankSeq, musicSequence(sound)))
             .setVideoCompositorSettings(settings)
-            .setTransmuxAudio(transmuxAudio && smallHeight == null)
+            .setTransmuxAudio(transmuxAudio && timing?.changesSpeed != true && smallHeight == null && sound.keepCar && sound.music == null)
             .small(
                 if (smallHeight == null) settings.outputSize.height
                 else if (layout == Layout.SIDE_BY_SIDE) smallHeight / 2 else smallHeight,
                 overlay,
+                timing,
             )
             .build()
     }

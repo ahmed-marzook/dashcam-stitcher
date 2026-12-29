@@ -44,6 +44,12 @@ data class UiState(
     val mapHideEnds: Boolean = true,          // hide where trips start and end (often home)
     val mirrorRear: Boolean = false,          // flip rear-camera footage left-right
     val viewing: SharedView? = null,          // a video opened from someone else, with its driving data
+    val sound: Sound = Sound.CAR,
+    val speedMode: SpeedMode = SpeedMode.NORMAL,
+    val music: Uri? = null,                   // chosen music track
+    val musicName: String? = null,
+    val offerOnPlug: Boolean = true,          // notification when the card is plugged in
+    val madeTrips: Set<String> = emptySet(),  // trips already made (by start time), for "make today's trips"
     val scanning: Boolean = false,
     val message: String? = null,
     val source: Source = Source.NORMAL,
@@ -104,6 +110,10 @@ data class UiState(
             else -> "${mainCam.label} + ${secondPicture!!.label.lowercase()} together"
         }
     }
+
+    /** Today's trips that haven't been made into videos yet. */
+    val todayUnmade: List<Trip>
+        get() = trips.filter { it.start.toLocalDate() == LocalDate.now() && it.start.toString() !in madeTrips }
 
     val tripsOnDate: List<Trip> get() = trips.filter { it.start.toLocalDate() == date }.sortedBy { it.start }
     val datesWithTrips: Set<LocalDate> get() = trips.map { it.start.toLocalDate() }.toSet()
@@ -185,6 +195,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             mapTiles = prefs.getBoolean("mapTiles", true),
             mapHideEnds = prefs.getBoolean("mapHideEnds", true),
             mirrorRear = prefs.getBoolean("mirrorRear", false),
+            sound = enumPref("sound", Sound.CAR),
+            speedMode = enumPref("speedMode", SpeedMode.NORMAL),
+            music = prefs.getString("music", null)?.let(Uri::parse),
+            musicName = prefs.getString("musicName", null),
+            offerOnPlug = prefs.getBoolean("offerOnPlug", true),
+            madeTrips = prefs.getStringSet("madeTrips", emptySet())!!.toSet(),
             drivers = prefs.getStringSet("drivers", emptySet())!!.mapNotNull { e ->
                 val (name, d) = e.split('|').takeIf { it.size == 2 } ?: return@mapNotNull null
                 runCatching { name to Driver.valueOf(d) }.getOrNull()
@@ -298,6 +314,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             message = "Can't read the card. Check the card reader is plugged in, then tap refresh.")
                     },
                 )
+            }
+            if (makeTodayPending && result.isSuccess) {
+                makeTodayPending = false
+                makeToday()
             }
             // Health check after the trips are showing, so it never holds them up.
             if (result.isSuccess) {
@@ -432,6 +452,54 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun closeShared() = _ui.update { it.copy(viewing = null) }
 
+    fun setSpeedMode(m: SpeedMode) {
+        _ui.update { it.copy(speedMode = m) }
+        prefs.edit { putString("speedMode", m.name) }
+    }
+
+    fun setSound(sound: Sound) {
+        _ui.update { it.copy(sound = sound) }
+        prefs.edit { putString("sound", sound.name) }
+    }
+
+    fun setMusic(uri: Uri) {
+        val app = getApplication<Application>()
+        runCatching { app.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        val name = runCatching {
+            app.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull() ?: "Music"
+        _ui.update { it.copy(sound = Sound.MUSIC, music = uri, musicName = name) }
+        prefs.edit { putString("sound", Sound.MUSIC.name); putString("music", uri.toString()); putString("musicName", name) }
+    }
+
+    fun setOfferOnPlug(on: Boolean) {
+        _ui.update { it.copy(offerOnPlug = on) }
+        prefs.edit { putBoolean("offerOnPlug", on) }
+    }
+
+    private var makeTodayPending = false
+
+    /** From the "card plugged in" notification: read the card, then make today's trips. */
+    fun makeTodayWhenReady() {
+        makeTodayPending = true
+        if (_ui.value.cardUri == null) { makeTodayPending = false; return }
+        rescan(selectLatest = true)
+    }
+
+    /** Ticks today's trips that haven't been made yet and makes them with the current settings. */
+    fun makeToday() {
+        val s = _ui.value
+        val todays = s.todayUnmade.ifEmpty { s.trips.filter { it.start.toLocalDate() == LocalDate.now() } }
+        if (todays.isEmpty()) {
+            _ui.update { it.copy(message = "No trips from today on the card.") }
+            return
+        }
+        _ui.update { it.copy(date = LocalDate.now(), checkedTrips = todays.map { t -> t.start }.toSet(), trims = emptyMap()) }
+        export()
+    }
+
     /** Remembers who was driving a trip (null = not set). Keyed by the first clip's name, which never changes. */
     fun setDriver(trip: Trip, driver: Driver?) {
         val key = trip.clips.first().name
@@ -542,8 +610,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 mirrorSecond = s.mirrorRear && cam == CamRole.REAR,
                 driver = trip?.let { s.drivers[it.clips.first().name] },
                 speed = track?.takeIf { s.review },
+                sound = if (s.sound == Sound.MUSIC && s.music == null) Sound.CAR else s.sound,
+                music = s.music,
+                speedMode = s.speedMode,
             )
         }
+        val made = s.madeTrips + s.segments.mapNotNull { seg -> s.tripsOnDate.firstOrNull { seg.clips.first() in it.clips }?.start?.toString() }
+        _ui.update { it.copy(madeTrips = made) }
+        prefs.edit { putStringSet("madeTrips", made.sorted().takeLast(500).toSet()) }
         ExportManager.start(getApplication(), requests)
     }
 }

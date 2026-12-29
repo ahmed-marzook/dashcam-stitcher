@@ -33,6 +33,16 @@
             </intent-filter>
         </activity>
 
+        <!-- Card plugged in: offer to make today's trips. -->
+        <receiver
+            android:name=".CardPlugReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MEDIA_MOUNTED" />
+                <data android:scheme="file" />
+            </intent-filter>
+        </receiver>
+
         <service
             android:name=".ExportService"
             android:exported="false"
