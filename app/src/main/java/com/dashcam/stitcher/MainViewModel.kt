@@ -11,6 +11,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.time.Duration
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -18,6 +20,9 @@ import java.time.format.DateTimeFormatter
 
 /** Part of a trip to keep, in milliseconds from the trip's start. */
 data class Trim(val startMs: Long, val endMs: Long)
+
+/** A video opened from someone else, and the driving data stored inside it. */
+data class SharedView(val uri: Uri, val data: DriveData)
 
 /** Wall-clock offset of a clip from the start of its trip. */
 fun Trip.offsetMs(clip: Clip): Long = Duration.between(start, clip.start).toMillis()
@@ -30,6 +35,15 @@ data class UiState(
     val profile: DashcamProfile? = null,      // the one in use for this card (null = not recognised yet)
     val mainCam: CamRole = CamRole.FRONT,     // what the first video slot holds on this card
     val secondCam: CamRole? = CamRole.INTERIOR, // the second slot (null = single-camera card)
+    val thirdCam: CamRole? = null,            // a third camera (front + interior + rear dashcams)
+    // What goes beside the main camera in the combined video: a camera, the map, or both.
+    val pictureCam: CamRole? = null,          // chosen camera (null = the card's second camera)
+    val pictureNoCam: Boolean = false,        // map only, no second camera
+    val pictureMap: Boolean = false,
+    val mapTiles: Boolean = true,             // OpenStreetMap street map behind the route
+    val mapHideEnds: Boolean = true,          // hide where trips start and end (often home)
+    val mirrorRear: Boolean = false,          // flip rear-camera footage left-right
+    val viewing: SharedView? = null,          // a video opened from someone else, with its driving data
     val scanning: Boolean = false,
     val message: String? = null,
     val source: Source = Source.NORMAL,
@@ -61,15 +75,34 @@ data class UiState(
     /** Driving review only when it's switched on and this dashcam records GPS. */
     val review: Boolean get() = drivingReview && profile?.hasGps != false
 
-    /** The videos this card can make: one camera only → just that one. */
-    val availableOutputs: List<Output> get() = if (secondCam == null) listOf(Output.FRONT) else Output.entries
-    /** What Make will produce. A single-camera card always makes its one video. */
-    val activeOutputs: Set<Output> get() = if (secondCam == null) setOf(Output.FRONT) else outputs.intersect(availableOutputs.toSet())
+    /** Cameras that can go beside the main one. */
+    val extraCams: List<CamRole> get() = listOfNotNull(secondCam, thirdCam)
+    /** The map needs GPS positions, so only dashcams with GPS. */
+    val mapAvailable: Boolean get() = profile?.hasGps == true
+    val showMap: Boolean get() = pictureMap && mapAvailable
+    /** The camera in the second picture, or null for none (map only, or a single-camera card). */
+    val secondPicture: CamRole?
+        get() = if (pictureNoCam && showMap) null else pictureCam?.takeIf { it in extraCams } ?: secondCam
+    private val hasSecondPicture: Boolean get() = secondPicture != null || showMap
+
+    /** The videos this card can make: one camera and no map → just that one. */
+    val availableOutputs: List<Output>
+        get() = when {
+            !hasSecondPicture -> listOf(Output.FRONT)
+            secondPicture == null -> listOf(Output.FRONT, Output.BOTH)
+            else -> Output.entries
+        }
+    /** What Make will produce. A single-camera card without the map always makes its one video. */
+    val activeOutputs: Set<Output> get() = if (!hasSecondPicture) setOf(Output.FRONT) else outputs.intersect(availableOutputs.toSet())
 
     fun outputLabel(o: Output): String = when (o) {
         Output.FRONT -> "${mainCam.label} camera"
-        Output.INTERIOR -> "${(secondCam ?: CamRole.INTERIOR).label} camera"
-        Output.BOTH -> "Both cameras together"
+        Output.INTERIOR -> "${(secondPicture ?: CamRole.INTERIOR).label} camera"
+        Output.BOTH -> when {
+            secondPicture == null -> "${mainCam.label} camera with the map"
+            showMap -> "${mainCam.label} + ${secondPicture!!.label.lowercase()} with the map"
+            else -> "${mainCam.label} + ${secondPicture!!.label.lowercase()} together"
+        }
     }
 
     val tripsOnDate: List<Trip> get() = trips.filter { it.start.toLocalDate() == date }.sortedBy { it.start }
@@ -146,6 +179,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             hudGraph = prefs.getBoolean("hudGraph", true),
             hudCircle = prefs.getBoolean("hudCircle", true),
             hudClock = prefs.getBoolean("hudClock", true),
+            pictureCam = prefs.getString("pictureCam", null)?.let { runCatching { CamRole.valueOf(it) }.getOrNull() },
+            pictureNoCam = prefs.getBoolean("pictureNoCam", false),
+            pictureMap = prefs.getBoolean("pictureMap", false),
+            mapTiles = prefs.getBoolean("mapTiles", true),
+            mapHideEnds = prefs.getBoolean("mapHideEnds", true),
+            mirrorRear = prefs.getBoolean("mirrorRear", false),
             drivers = prefs.getStringSet("drivers", emptySet())!!.mapNotNull { e ->
                 val (name, d) = e.split('|').takeIf { it.size == 2 } ?: return@mapNotNull null
                 runCatching { name to Driver.valueOf(d) }.getOrNull()
@@ -250,7 +289,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     onSuccess = { scan ->
                         val trips = scan.trips
                         val next = s.copy(scanning = false, trips = trips, trims = emptyMap(),
-                            mainCam = scan.main, secondCam = scan.second,
+                            mainCam = scan.main, secondCam = scan.second, thirdCam = scan.third,
                             message = if (trips.isEmpty()) "No ${s.source.label.lowercase()} recordings on the card." else null)
                         if (selectLatest || s.date == null) next.withLatest() else next
                     },
@@ -344,12 +383,54 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** GPS speed and driving events for a trip, or null when the review is switched off. */
     suspend fun speed(trip: Trip): TripSpeed? {
+        if (!_ui.value.review) return null
+        return track(trip)
+    }
+
+    /** The trip's GPS data whether or not the driving review is on (the map needs it). */
+    private suspend fun track(trip: Trip): TripSpeed? {
         val s = _ui.value
-        if (!s.review) return null
         val uri = s.cardUri ?: return null
-        val p = s.profile ?: return null
+        val p = s.profile?.takeIf { it.hasGps } ?: return null
         return scanner.speed(uri, p, s.source, trip)
     }
+
+    /** What goes beside the main camera: [cam] (null = no camera, map only) and/or the map. */
+    fun setPicture(cam: CamRole?, map: Boolean) {
+        _ui.update { it.copy(pictureCam = cam, pictureNoCam = cam == null, pictureMap = map) }
+        prefs.edit { putString("pictureCam", cam?.name); putBoolean("pictureNoCam", cam == null); putBoolean("pictureMap", map) }
+    }
+
+    fun setMapOptions(tiles: Boolean, hideEnds: Boolean) {
+        _ui.update { it.copy(mapTiles = tiles, mapHideEnds = hideEnds) }
+        prefs.edit { putBoolean("mapTiles", tiles); putBoolean("mapHideEnds", hideEnds) }
+    }
+
+    fun setMirrorRear(on: Boolean) {
+        _ui.update { it.copy(mirrorRear = on) }
+        prefs.edit { putBoolean("mirrorRear", on) }
+    }
+
+    private val shared = SharedVideos(app)
+
+    /** Opens a video made by the app (perhaps on another phone) with the driving data stored inside it. */
+    fun openSharedVideo(uri: Uri) = viewModelScope.launch {
+        val app = getApplication<Application>()
+        runCatching { app.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        val data = withContext(Dispatchers.IO) { DriveDataFile.read(app, uri) }
+        if (data == null) {
+            _ui.update {
+                it.copy(message = "This video has no driving data to show. It may not be from Dashcam Stitcher 1.12 or newer, " +
+                    "or it was compressed when it was sent: ask for it to be sent as a file or document instead " +
+                    "(in WhatsApp: attach → Document), or by Quick Share, Google Drive or email.")
+            }
+            return@launch
+        }
+        withContext(Dispatchers.IO) { shared.save(uri, data, DriveDataFile.toJson(data)) }
+        _ui.update { it.copy(viewing = SharedView(uri, data)) }
+    }
+
+    fun closeShared() = _ui.update { it.copy(viewing = null) }
 
     /** Remembers who was driving a trip (null = not set). Keyed by the first clip's name, which never changes. */
     fun setDriver(trip: Trip, driver: Driver?) {
@@ -368,13 +449,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(showProgress = true, progress = null) }
         viewModelScope.launch {
             val s = _ui.value
-            val uri = s.cardUri ?: return@launch _ui.update { it.copy(progress = emptyList()) }
-            val p = s.profile ?: return@launch _ui.update { it.copy(progress = emptyList()) }
-            val sessions = s.trips.mapNotNull { trip ->
+            val uri = s.cardUri
+            val p = s.profile
+            val card = if (uri == null || p == null) emptyList() else s.trips.mapNotNull { trip ->
                 val score = scoreTrip(scanner.speed(uri, p, s.source, trip)) ?: return@mapNotNull null
                 Session(trip, score, s.drivers[trip.clips.first().name])
             }
-            _ui.update { it.copy(progress = sessions) }
+            // Videos opened on this phone, unless the same trip is also on the card.
+            val opened = withContext(Dispatchers.IO) { shared.all() }.mapNotNull { e ->
+                if (card.any { c -> !e.data.start.isBefore(c.trip.start) && e.data.start.isBefore(c.trip.end) }) return@mapNotNull null
+                val trip = DriveDataFile.asTrip(e.uri, e.data)
+                val score = scoreTrip(e.data.speed) ?: return@mapNotNull null
+                Session(trip, score, s.drivers[trip.clips.first().name] ?: e.data.driver)
+            }
+            _ui.update { it.copy(progress = (card + opened).sortedByDescending { x -> x.trip.start }) }
         }
     }
 
@@ -386,8 +474,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** From the Progress page: jump to that trip's day and open its preview. */
-    fun openTripFromProgress(trip: Trip) = _ui.update {
-        it.copy(showProgress = false, date = trip.start.toLocalDate(), checkedTrips = setOf(trip.start), previewing = trip)
+    fun openTripFromProgress(trip: Trip) {
+        if (trip.clips.first().name.startsWith(DriveDataFile.SHARED_PREFIX)) {
+            val e = shared.all().firstOrNull { it.data.start == trip.start } ?: return
+            _ui.update { it.copy(showProgress = false, viewing = SharedView(e.uri, e.data)) }
+            return
+        }
+        _ui.update {
+            it.copy(showProgress = false, date = trip.start.toLocalDate(), checkedTrips = setOf(trip.start), previewing = trip)
+        }
     }
 
     fun showHistory(show: Boolean) = _ui.update { it.copy(showHistory = show) }
@@ -409,13 +504,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // One set of videos per trip: smaller files, and one problem trip can't spoil the rest.
         val requests = s.segments.map { seg ->
             val trip = s.tripsOnDate.firstOrNull { seg.clips.first() in it.clips }
-            val marks = trip?.let { speed(it) }?.takeIf { it.hasData }?.takeIf { s.hudDial || s.hudGraph || s.hudCircle || s.hudClock }
+            val track = trip?.let { track(it) }?.takeIf { it.hasData }
+            val marks = track?.takeIf { s.review }?.takeIf { s.hudDial || s.hudGraph || s.hudCircle || s.hudClock }
                 ?.let { DrivingMarks(it, s.speedUnit, s.hudDial, s.hudGraph, s.hudCircle, trip.start, s.hudClock) }
+            val cam = s.secondPicture
+            // Put the chosen camera in the second slot (or none, when it's the map only).
+            val clips = seg.clips.map { c ->
+                when {
+                    cam == null -> c.copy(interior = null)
+                    cam == s.thirdCam -> c.copy(interior = c.third)
+                    else -> c
+                }
+            }
+            val map = track?.takeIf { s.showMap && Output.BOTH in outputs }?.let {
+                MapOptions(it, s.speedUnit, withCamera = cam != null, tiles = s.mapTiles, hideEndsMeters = if (s.mapHideEnds) 400 else 0)
+            }
             val trimmed = seg.firstStartMs > 0 || seg.lastEndMs != null
             val title = if (trimmed) seg.from.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HHmmss")) + "-" + seg.to.format(hms)
             else seg.from.format(day) + "-" + seg.to.format(hm)
             ExportRequest(
-                clips = seg.clips,
+                clips = clips,
                 outputs = outputs,
                 layout = s.layout,
                 title = title + if (s.source != Source.NORMAL) " ${s.source.label}" else "",
@@ -428,7 +536,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 marks = marks,
                 marksOnSingle = s.marksOnSingle,
                 mainLabel = s.mainCam.label,
-                secondLabel = (s.secondCam ?: CamRole.INTERIOR).label,
+                secondLabel = (cam ?: s.secondCam ?: CamRole.INTERIOR).label,
+                map = map,
+                mirrorMain = s.mirrorRear && s.mainCam == CamRole.REAR,
+                mirrorSecond = s.mirrorRear && cam == CamRole.REAR,
+                driver = trip?.let { s.drivers[it.clips.first().name] },
+                speed = track?.takeIf { s.review },
             )
         }
         ExportManager.start(getApplication(), requests)

@@ -103,6 +103,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (savedInstanceState == null) openFrom(intent)
         setContent {
             val dark = isSystemInDarkTheme()
             val colors = when {
@@ -114,9 +115,26 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = colors) { App() }
         }
     }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        openFrom(intent)
+    }
+
+    /** A video opened with (or shared to) the app: show its driving review. */
+    private fun openFrom(intent: android.content.Intent?) {
+        val uri = when (intent?.action) {
+            android.content.Intent.ACTION_VIEW -> intent.data
+            android.content.Intent.ACTION_SEND ->
+                if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(android.content.Intent.EXTRA_STREAM, android.net.Uri::class.java)
+                else @Suppress("DEPRECATION") intent.getParcelableExtra(android.content.Intent.EXTRA_STREAM)
+            else -> null
+        } ?: return
+        androidx.lifecycle.ViewModelProvider(this)[MainViewModel::class.java].openSharedVideo(uri)
+    }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun App(vm: MainViewModel = viewModel()) {
     val ui by vm.ui.collectAsStateWithLifecycle()
@@ -128,6 +146,9 @@ private fun App(vm: MainViewModel = viewModel()) {
     }
     val askNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         vm.export()
+    }
+    val pickVideo = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.openSharedVideo(uri)
     }
 
     // Keep the screen on while a video is being made.
@@ -158,6 +179,23 @@ private fun App(vm: MainViewModel = viewModel()) {
 
     if (ui.showHistory) {
         HistoryScreen(onClose = { vm.showHistory(false) })
+        return
+    }
+
+    ui.viewing?.let { v ->
+        val trip = remember(v) { DriveDataFile.asTrip(v.uri, v.data) }
+        PreviewScreen(
+            speed = v.data.speed,
+            unit = ui.speedUnit,
+            mainLabel = "Video",
+            secondLabel = null,
+            trip = trip,
+            initialTrim = null,
+            onDone = {},
+            onClose = vm::closeShared,
+            lengthMs = v.data.lengthMs,
+            viewOnly = true,
+        )
         return
     }
 
@@ -336,9 +374,46 @@ private fun App(vm: MainViewModel = viewModel()) {
                     // ---- Outputs ----
                     item {
                         Section("Videos to make") {
+                            // What goes beside the main camera: another camera, the map, or both.
+                            val choices = buildList<Pair<CamRole?, Boolean>> {
+                                ui.extraCams.forEach { add(it to false) }
+                                if (ui.mapAvailable) { add(null to true); ui.extraCams.forEach { add(it to true) } }
+                            }
+                            if (choices.size > 1) {
+                                Text("Second picture", style = MaterialTheme.typography.labelLarge)
+                                androidx.compose.foundation.layout.FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.padding(bottom = 4.dp),
+                                ) {
+                                    choices.forEach { (cam, map) ->
+                                        val selected = ui.secondPicture == cam && ui.showMap == map
+                                        FilterChip(
+                                            selected = selected,
+                                            onClick = { vm.setPicture(cam, map) },
+                                            label = { Text(when { cam == null -> "Map"; map -> "Map + ${cam.label.lowercase()}"; else -> cam.label }) },
+                                        )
+                                    }
+                                }
+                                if (ui.showMap) {
+                                    Text(
+                                        "The trip's route, coloured by speed, with a dot showing where the car is.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    SwitchRow("Street map behind the route", "Free OpenStreetMap map, downloaded while the video is made (needs internet). Off: the route on a plain background.",
+                                        ui.mapTiles) { vm.setMapOptions(it, ui.mapHideEnds) }
+                                    SwitchRow("Hide where trips start and end", "Leaves the first and last 400 m off the map, so home isn't shown.",
+                                        ui.mapHideEnds) { vm.setMapOptions(ui.mapTiles, it) }
+                                }
+                            }
+                            if (ui.mainCam == CamRole.REAR || CamRole.REAR in ui.extraCams) {
+                                SwitchRow("Mirror the rear camera", "Turn on if the rear camera's picture is the wrong way round.",
+                                    ui.mirrorRear) { vm.setMirrorRear(it) }
+                            }
+                            val canChoose = ui.availableOutputs.size > 1
                             ui.availableOutputs.forEach { o ->
-                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().toggleable(value = o in ui.activeOutputs, enabled = ui.secondCam != null, role = Role.Checkbox, onValueChange = { vm.toggleOutput(o) })) {
-                                    Checkbox(checked = o in ui.activeOutputs, onCheckedChange = null, enabled = ui.secondCam != null, modifier = Modifier.padding(12.dp))
+                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().toggleable(value = o in ui.activeOutputs, enabled = canChoose, role = Role.Checkbox, onValueChange = { vm.toggleOutput(o) })) {
+                                    Checkbox(checked = o in ui.activeOutputs, onCheckedChange = null, enabled = canChoose, modifier = Modifier.padding(12.dp))
                                     Text(ui.outputLabel(o))
                                 }
                             }
@@ -412,12 +487,29 @@ private fun App(vm: MainViewModel = viewModel()) {
                             )
                         }
                         Text(
-                            if (ui.secondCam == null) "Each trip gets its own video, saved to Movies/Dashcam."
+                            if (ui.availableOutputs.size == 1) "Each trip gets its own video, saved to Movies/Dashcam."
                             else "Each trip gets its own videos, saved to Movies/Dashcam. Single-camera videos are quick; the combined video takes longer because it's re-made.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(top = 6.dp),
                         )
+                    }
+                }
+            }
+
+            // ---- Videos sent to you ----
+            item {
+                Section("Watch a video someone sent you") {
+                    Text(
+                        "Videos made by this app carry their speed graph, harsh braking and score, so you can watch them " +
+                            "here without the SD card. Open one from your files, or tap Share → Dashcam Stitcher. " +
+                            "If it was sent by WhatsApp, it needs to be sent as a document.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
+                        OutlinedButton(onClick = { pickVideo.launch(arrayOf("video/mp4")) }) { Text("Open a video") }
+                        if (ui.cardUri == null) OutlinedButton(onClick = vm::openProgress) { Text("Progress") }
                     }
                 }
             }
@@ -822,3 +914,18 @@ private fun gb(bytes: Long): String =
 
 /** The guide for adding support for another dashcam. */
 private const val ADD_DASHCAM_URL = "https://github.com/ahmed-marzook/dashcam-stitcher/blob/main/docs/ADDING_A_DASHCAM.md"
+
+/** A labelled switch with a short explanation underneath. */
+@Composable
+private fun SwitchRow(title: String, detail: String, on: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth().padding(top = 4.dp).toggleable(value = on, role = Role.Switch, onValueChange = onChange),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title)
+            Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = on, onCheckedChange = null, modifier = Modifier.padding(start = 8.dp))
+    }
+}

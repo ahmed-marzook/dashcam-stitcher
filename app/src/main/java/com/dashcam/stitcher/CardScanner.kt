@@ -33,7 +33,10 @@ enum class Source(val label: String) {
  * camera): see [ScanResult]. [start] is already corrected to the phone's time zone; [name] is the clip's
  * folder name (one folder per clip) or its time stamp as the dashcam wrote it.
  */
-data class Clip(val start: LocalDateTime, val front: Uri?, val interior: Uri?, val dirId: String, val name: String)
+data class Clip(
+    val start: LocalDateTime, val front: Uri?, val interior: Uri?, val dirId: String, val name: String,
+    val third: Uri? = null,   // a third camera (rear, on front + interior + rear dashcams)
+)
 
 /** Time zones the dashcam's clock might be set to. */
 enum class DashcamClock(val label: String, val zone: ZoneId?) {
@@ -53,7 +56,7 @@ const val GAP_MINUTES = 3L
 private val NAME_STAMP = DateTimeFormatter.ofPattern("yyyyMMddHHmmss")
 
 /** Trips found on the card, and which camera fills each of the two video slots on this card. */
-data class ScanResult(val trips: List<Trip>, val main: CamRole, val second: CamRole?)
+data class ScanResult(val trips: List<Trip>, val main: CamRole, val second: CamRole?, val third: CamRole? = null)
 
 /**
  * Reads the card through the Storage Access Framework, following a [DashcamProfile]. The card is only read.
@@ -159,7 +162,7 @@ class CardScanner(private val context: Context) {
     }
 
     /** Which cameras fill the two video slots, from the cameras actually found on the card. */
-    private fun slots(raw: List<RawClip>): Pair<CamRole, CamRole?> {
+    private fun slots(raw: List<RawClip>): Triple<CamRole, CamRole?, CamRole?> {
         val seen = raw.flatMap { it.files.keys }.toSet()
         val main = when {
             CamRole.FRONT in seen || seen.isEmpty() -> CamRole.FRONT
@@ -167,24 +170,26 @@ class CardScanner(private val context: Context) {
             else -> CamRole.INTERIOR
         }
         val second = listOf(CamRole.INTERIOR, CamRole.REAR).firstOrNull { it in seen && it != main }
-        return main to second
+        val third = CamRole.entries.firstOrNull { it in seen && it != main && it != second }
+        return Triple(main, second, third)
     }
 
     /** Returns all trips in [source], newest first, and which cameras the card has. */
     suspend fun scan(tree: Uri, profile: DashcamProfile, source: Source, clock: DashcamClock): ScanResult = withContext(Dispatchers.IO) {
         val raw = rawClips(tree, profile, source)
-        val (main, second) = slots(raw)
+        val (main, second, third) = slots(raw)
         val clips = raw.mapNotNull { r ->
             val front = r.files[main]?.let { DocumentsContract.buildDocumentUriUsingTree(tree, it.id) }
             val inner = second?.let { r.files[it] }?.let { DocumentsContract.buildDocumentUriUsingTree(tree, it.id) }
+            val extra = third?.let { r.files[it] }?.let { DocumentsContract.buildDocumentUriUsingTree(tree, it.id) }
             if (front == null && inner == null) return@mapNotNull null
             // Convert from the dashcam's clock to this phone's local time.
             val start = clock.zone?.let {
                 r.stamped.atZone(it).withZoneSameInstant(ZoneId.systemDefault()).toLocalDateTime()
             } ?: r.stamped
-            Clip(start, front, inner, r.dirId, r.name)
+            Clip(start, front, inner, r.dirId, r.name, extra)
         }
-        ScanResult(groupIntoTrips(clips.sortedBy { it.start }).reversed(), main, second)
+        ScanResult(groupIntoTrips(clips.sortedBy { it.start }).reversed(), main, second, third)
     }
 
     private val thumbs = android.util.LruCache<String, Bitmap>(80)

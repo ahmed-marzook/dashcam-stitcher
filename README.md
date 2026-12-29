@@ -31,6 +31,8 @@ The app detects the dashcam from the card (or you can choose it under **Dashcam*
 
 - **Finds your trips.** It groups clips into trips (a gap of more than 3 minutes starts a new trip). You can pick the latest trip, today's, or any day with recordings. Each trip shows thumbnails of the road and the inside camera.
 - **Makes three kinds of video.** Front only, interior only, or both together (picture-in-picture with a choice of corner and size, side by side, or stacked).
+  - **Second picture:** the combined video can show the interior or rear camera, a **minimap**, or the map plus a camera. On three-camera dashcams, pick interior or rear. Rear footage can be mirrored if it's the wrong way round.
+  - **Minimap:** the trip's route coloured by speed (blue slow → red fast), with a dot following the car, on a free [OpenStreetMap](https://www.openstreetmap.org/copyright) street map. It can also use a plain background with no download. By default it leaves out the first and last 400 m of each trip, so home isn't shown.
   - Front and interior videos are joined without re-encoding, so they're quick and lossless.
 - **Quality.** Full (original 1080p), Small (720p, about 20 MB a minute) or Smallest (480p, about 10 MB a minute).
 - **Preview and trim.** Watch the whole trip, switch between cameras, and keep just part of it.
@@ -49,8 +51,16 @@ The app detects the dashcam from the card (or you can choose it under **Dashcam*
   - Tag each trip as driven by the learner or by someone else, and filter progress by driver.
 - **Copes with flaky card readers.** It copies the clips to the phone before joining them, waits and resumes if the card drops out, and checks free space first. It also shows a card health check.
 - **Saved videos.** Play, share or delete what you've made. Delete moves a video to Android's bin.
+- **Send a video with its driving review.** Made videos carry their speed graph, events, score and driver inside the file (no GPS positions). Someone else with the app can open the video (from Files, or Share → Dashcam Stitcher) and see the speed graph and events, without the SD card. It's also added to their Progress page.
+  - Send it as a file: WhatsApp's normal video send re-compresses it and drops the data, so use attach → **Document**, Quick Share, Google Drive or email. The on-screen display is part of the picture either way.
 
 Nothing is ever written to the SD card. Working copies are deleted after each export.
+
+## Privacy
+
+- The app reads the card and never changes it. Nothing is uploaded.
+- The only internet use is the minimap's street map: the map tiles for the trip's area are downloaded from OpenStreetMap's servers (which can see which area was asked for) and kept on the phone for a week. Turn **Street map behind the route** off to use no internet at all.
+- Driving data stored inside made videos has speed and heading only, never GPS positions. The minimap is drawn into the picture, with the trip's start and end hidden by default.
 
 ## How the score works
 
@@ -75,6 +85,8 @@ The thresholds are in `SpeedData.kt` and the weights in `DrivingScore.kt`.
 | `DashcamProfile.kt`, `assets/dashcams/*.json` | Dashcam profiles: folders, file names, cameras, GPS type, clock |
 | `CardScanner.kt` | Reads the card through the Storage Access Framework, following the profile: clips, trips, thumbnails, GPS, card health |
 | `NovatekGps.kt` | Reads GPS embedded in Novatek-based cameras' MP4s (VIOFO and others) |
+| `MiniMap.kt` | The minimap: OpenStreetMap tiles (cached), the speed-coloured route and the moving dot |
+| `DriveData.kt` | Driving data stored inside made videos, and videos opened from someone else |
 | `Exporter.kt` | Media3 compositions for each video type and layout |
 | `ExportService.kt` | Foreground service that copies the clips, runs the exports and saves them to Movies/Dashcam |
 | `DrivingMarks.kt` | The on-screen display (speed dial, graph, date and time, G-force circle) drawn onto video frames |
@@ -85,7 +97,6 @@ The thresholds are in `SpeedData.kt` and the weights in `DrivingScore.kt`.
 ## Future ideas
 
 - **More dashcams:** profiles for Vantrue, Azdome, Rove and Anker Roav (same GPS reader as VIOFO), then 70mai (GPS in a separate `GPSData` text file), BlackVue (`.gps` files), Nextbase, Thinkware and Garmin. Each needs sample files from a real card.
-- **Three-camera videos:** front + interior + rear in one video. Today, a three-camera card combines front and interior.
+- **Three-camera videos:** front + interior + rear in one video. Today, you choose interior or rear as the second picture.
 - **Use the dashcam's accelerometer** (`$GSENS`, 10 Hz) alongside GPS for sharper braking detection. This needs the camera's mounting angle to be worked out first.
-- **Keep driving history on the phone**, so scores survive after the dashcam records over old footage.
 - **Speed limits.** Compare speed against the local limit, for example from OpenStreetMap data.

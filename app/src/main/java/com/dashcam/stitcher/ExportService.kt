@@ -8,7 +8,10 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.RectF
 import android.net.Uri
+import androidx.media3.common.util.Size
+import androidx.media3.effect.OverlayEffect
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -182,7 +185,8 @@ class ExportService : Service() {
                         val temp = File(dir, name)
                         try {
                             checkSpace(dir, request, output)
-                            exportOne(request, output, temp) { update(it, false) }
+                            val pieces = exportOne(request, output, temp) { update(it, false) }
+                            embedDriveData(request, pieces, temp, label)
                             update(null, true)
                             saved += SavedVideo(name, saveToGallery(this, temp, name))
                         } catch (e: CancellationException) {
@@ -347,44 +351,131 @@ class ExportService : Service() {
         }
     }
 
-    /**
-     * The speed / driving-event overlay for this video, or null. Combined and small videos are
-     * re-made anyway, so they always get it; front/interior only when asked (it makes them slower).
-     */
-    private suspend fun marksOverlay(request: ExportRequest, output: Output, small: Boolean): androidx.media3.common.Effect? {
-        val marks = request.marks?.takeIf { it.speed.hasData } ?: return null
+    /** True when the combined video shows the map in place of a second camera. */
+    private fun mapOnly(request: ExportRequest, output: Output) = output == Output.BOTH && request.map?.withCamera == false
+
+    /** The clips that make up [output]'s video. */
+    private fun clipsFor(request: ExportRequest, output: Output): List<Clip> = when {
+        output == Output.FRONT || mapOnly(request, output) -> request.clips.filter { it.front != null }
+        output == Output.INTERIOR -> request.clips.filter { it.interior != null }
+        else -> request.clips.filter { it.front != null && it.interior != null }
+    }
+
+    /** Where each clip lands in [output]'s video, for lining up speed data. Null without a trip start. */
+    private suspend fun piecesFor(request: ExportRequest, output: Output): List<TimePiece>? {
         val tripStart = request.tripStart ?: return null
-        if (output != Output.BOTH && !small && !request.marksOnSingle) return null
-        val clips = when (output) {
-            Output.FRONT -> request.clips.filter { it.front != null }
-            Output.INTERIOR -> request.clips.filter { it.interior != null }
-            Output.BOTH -> request.clips.filter { it.front != null && it.interior != null }
-        }
-        if (clips.isEmpty()) return null
+        val clips = clipsFor(request, output).takeIf { it.isNotEmpty() } ?: return null
+        val both = output == Output.BOTH && !mapOnly(request, output)
         val durations = clips.map { c ->
-            when (output) {
-                Output.FRONT -> Compositions.durationMs(this, c.front!!)
-                Output.INTERIOR -> Compositions.durationMs(this, c.interior!!)
-                Output.BOTH -> minOf(Compositions.durationMs(this, c.front!!), Compositions.durationMs(this, c.interior!!))
+            when {
+                both -> minOf(Compositions.durationMs(this, c.front!!), Compositions.durationMs(this, c.interior!!))
+                output == Output.INTERIOR -> Compositions.durationMs(this, c.interior!!)
+                else -> Compositions.durationMs(this, c.front!!)
             }
         }
         val offsets = clips.map { java.time.Duration.between(tripStart, it.start).toMillis() }
-        val pieces = Compositions.timePieces(durations, offsets, request.firstStartMs, request.lastEndMs)
-        val avoid = if (output == Output.BOTH && request.layout == Layout.PIP) request.pipCorner else null
-        val stacked = output == Output.BOTH && request.layout == Layout.STACKED
-        return DrivingMarksOverlay.effect(marks, pieces, avoid, request.pipSize.fraction, nearBottom = stacked)
+        return Compositions.timePieces(durations, offsets, request.firstStartMs, request.lastEndMs)
     }
 
-    private suspend fun exportOne(request: ExportRequest, output: Output, file: File, onProgress: (Int?) -> Unit) {
+    /**
+     * Where the minimap goes in a frame of [frame] size: a whole cell when it replaces the second camera
+     * side by side or stacked, else a box (in the picture-in-picture corner, or a top corner of the main picture).
+     */
+    private fun mapRect(request: ExportRequest, frame: Size, mapOnly: Boolean): RectF {
+        val w = frame.width.toFloat(); val h = frame.height.toFloat()
+        if (mapOnly && request.layout == Layout.SIDE_BY_SIDE) return RectF(w / 2, 0f, w, h)
+        if (mapOnly && request.layout == Layout.STACKED) return RectF(0f, h / 2, w, h)
+        val (cellW, cellH) = when (request.layout) {
+            Layout.PIP -> w to h
+            Layout.SIDE_BY_SIDE -> w / 2 to h
+            Layout.STACKED -> w to h / 2
+        }
+        val bw = cellW * if (request.layout == Layout.PIP) request.pipSize.fraction else 0.3f
+        val bh = bw * 3 / 4
+        val m = 0.04f * cellW
+        val (right, top) = when {
+            mapOnly -> (request.pipCorner == PipCorner.TOP_RIGHT || request.pipCorner == PipCorner.BOTTOM_RIGHT) to
+                (request.pipCorner == PipCorner.TOP_LEFT || request.pipCorner == PipCorner.TOP_RIGHT)
+            // Beside the camera box: above it when it's at the bottom, across from it when it's at the top.
+            request.layout == Layout.PIP -> (request.pipCorner == PipCorner.BOTTOM_RIGHT || request.pipCorner == PipCorner.TOP_LEFT) to true
+            else -> true to true
+        }
+        val x = if (right) cellW - m - bw else m
+        val y = if (top) m else cellH - m - bh
+        return RectF(x, y, x + bw, y + bh)
+    }
+
+    private class Overlays(val effect: androidx.media3.common.Effect?, val pieces: List<TimePiece>?, val mapMissing: Boolean)
+
+    /**
+     * The on-screen display and minimap for [output]. Combined and small videos are re-made anyway, so they
+     * always get the display; single-camera full-quality ones only when asked (it makes them slower).
+     */
+    private suspend fun overlays(request: ExportRequest, output: Output, small: Boolean): Overlays {
+        val pieces = piecesFor(request, output)
+        val list = mutableListOf<androidx.media3.effect.TextureOverlay>()
+        val mapOnly = mapOnly(request, output)
+        val marks = request.marks?.takeIf { it.speed.hasData }
+            ?.takeIf { output == Output.BOTH || small || request.marksOnSingle }
+        var mapMissing = false
+        val map = request.map
+        if (output == Output.BOTH && map != null) {
+            val overlay = if (pieces == null) null else {
+                val cam = clipsFor(request, output).firstOrNull()?.front?.let { Compositions.sizeOf(this, it) } ?: Size(1920, 1080)
+                val frame = Compositions.combinedSize(request.layout, cam, request.quality.height)
+                val rect = mapRect(request, frame, mapOnly)
+                val fullCell = mapOnly && request.layout != Layout.PIP
+                val reserve = if (fullCell && marks != null) (rect.height() * 0.3f).toInt() else 0
+                MiniMap.prepare(this, map.speed.samples, map.unit, rect.width().toInt(), rect.height().toInt(),
+                    map.tiles, map.hideEndsMeters, reserve)?.let { base ->
+                    MiniMapOverlay(base, map.speed.samples, pieces, { size -> mapRect(request, size, mapOnly) }, !fullCell, map.hideEndsMeters)
+                }
+            }
+            if (overlay != null) list += overlay else mapMissing = true
+        }
+        if (marks != null && pieces != null) {
+            val secondInCorner = request.layout == Layout.PIP && output == Output.BOTH
+            val avoid = if (secondInCorner) request.pipCorner else null
+            val stacked = output == Output.BOTH && request.layout == Layout.STACKED
+            list += DrivingMarksOverlay(marks, pieces, avoid, request.pipSize.fraction, stacked)
+        }
+        return Overlays(if (list.isEmpty()) null else OverlayEffect(list), pieces, mapMissing)
+    }
+
+    /** Adds the speed data to the finished video so it can be opened in the app on another phone. */
+    private suspend fun embedDriveData(request: ExportRequest, pieces: List<TimePiece>?, file: File, label: String) {
+        val speed = request.speed?.takeIf { it.hasData } ?: return
+        val tripStart = request.tripStart ?: return
+        if (pieces == null) return
+        runCatching {
+            val length = Compositions.durationMs(this, Uri.fromFile(file))
+            DriveDataFile.forVideo(label, tripStart, speed, pieces, length, request.driver)?.let { DriveDataFile.append(file, it) }
+        }.onFailure { android.util.Log.w("ExportService", "couldn't add driving data", it) }
+    }
+
+    /** Makes one video; returns where each clip landed in it (for the driving data), if known. */
+    private suspend fun exportOne(request: ExportRequest, output: Output, file: File, onProgress: (Int?) -> Unit): List<TimePiece>? {
         val small = request.quality != Quality.FULL
         val smallHeight = request.quality.height
-        val overlay = marksOverlay(request, output, small)
-        suspend fun build(fast: Boolean): Composition = when (output) {
-            Output.FRONT -> Compositions.singleCamera(
-                request.clips.mapNotNull { it.front }, fast, request.firstStartMs, request.lastEndMs, smallHeight, overlay)
-            Output.INTERIOR -> Compositions.singleCamera(
-                request.clips.mapNotNull { it.interior }, fast, request.firstStartMs, request.lastEndMs, smallHeight, overlay)
-            Output.BOTH -> Compositions.bothCameras(
+        val mapOnly = mapOnly(request, output)
+        val hasInput = clipsFor(request, output).isNotEmpty()
+        val what = when (output) { Output.FRONT -> request.mainLabel; Output.INTERIOR -> request.secondLabel; Output.BOTH -> "combined" }
+        if (!hasInput) error("No ${what.lowercase()} clips in this selection")
+        val prepared = overlays(request, output, small)
+        if (mapOnly && prepared.mapMissing) error("No GPS positions in this trip to draw the map")
+        val overlay = prepared.effect
+        suspend fun build(fast: Boolean): Composition = when {
+            output == Output.FRONT -> Compositions.singleCamera(
+                request.clips.mapNotNull { it.front }, fast, request.firstStartMs, request.lastEndMs, smallHeight, overlay, request.mirrorMain)
+            output == Output.INTERIOR -> Compositions.singleCamera(
+                request.clips.mapNotNull { it.interior }, fast, request.firstStartMs, request.lastEndMs, smallHeight, overlay, request.mirrorSecond)
+            mapOnly && request.layout == Layout.PIP -> Compositions.singleCamera(
+                request.clips.mapNotNull { it.front }, false, request.firstStartMs, request.lastEndMs,
+                smallHeight ?: Compositions.sizeOf(this, request.clips.firstNotNullOf { it.front })?.height, overlay, request.mirrorMain)
+            mapOnly -> Compositions.withBlank(
+                this, request.clips.mapNotNull { it.front }, request.layout, fast, request.firstStartMs, request.lastEndMs,
+                smallHeight, overlay, request.mirrorMain)
+            else -> Compositions.bothCameras(
                 this,
                 request.clips.mapNotNull { c -> if (c.front != null && c.interior != null) c.front to c.interior else null },
                 request.layout,
@@ -395,20 +486,15 @@ class ExportService : Service() {
                 pipCorner = request.pipCorner,
                 pipSize = request.pipSize,
                 overlay = overlay,
+                mirrorFront = request.mirrorMain,
+                mirrorInterior = request.mirrorSecond,
             )
         }
-        val hasInput = when (output) {
-            Output.FRONT -> request.clips.any { it.front != null }
-            Output.INTERIOR -> request.clips.any { it.interior != null }
-            Output.BOTH -> request.clips.any { it.front != null && it.interior != null }
-        }
-        val what = when (output) { Output.FRONT -> request.mainLabel; Output.INTERIOR -> request.secondLabel; Output.BOTH -> "combined" }
-        if (!hasInput) error("No ${what.lowercase()} clips in this selection")
 
         // Small copies are always re-encoded, so there's no quick attempt.
         if (small) {
             run(build(fast = false), file, onProgress, bitrate = request.quality.bitrate)
-            return
+            return prepared.pieces
         }
         // First try the quick way (no re-encoding where possible); if the phone can't, re-encode.
         try {
@@ -422,6 +508,7 @@ class ExportService : Service() {
                 throw BothAttemptsFailed(quick, slow)
             }
         }
+        return prepared.pieces
     }
 
     private suspend fun run(

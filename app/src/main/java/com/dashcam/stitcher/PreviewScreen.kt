@@ -82,10 +82,12 @@ fun PreviewScreen(
     unit: SpeedUnit = SpeedUnit.MPH,
     mainLabel: String = "Front camera",
     secondLabel: String? = "Interior camera",   // null = single-camera dashcam
+    lengthMs: Long? = null,      // the real length, when it isn't whole minutes (an opened video)
+    viewOnly: Boolean = false,   // just watch: no part to keep
 ) {
     BackHandler(onBack = onClose)
     val context = LocalContext.current
-    val length = trip.lengthMs.coerceAtLeast(1)
+    val length = (lengthMs ?: trip.lengthMs).coerceAtLeast(1)
     val offsets = remember(trip) { trip.clips.map { trip.offsetMs(it) } }
 
     val player = remember { ExoPlayer.Builder(context).build() }
@@ -139,7 +141,7 @@ fun PreviewScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("${trip.start.format(DAY_SHORT)} · ${clock(0).take(5)}–${trip.end.format(HMS).take(5)}") },
+                title = { Text("${trip.start.format(DAY_SHORT)} · ${clock(0).take(5)}–${clock(length).take(5)}") },
                 navigationIcon = { IconButton(onClick = onClose) { Icon(Icons.Default.Close, "Close") } },
             )
         },
@@ -207,6 +209,7 @@ fun PreviewScreen(
                 }
 
                 // ---- Trim ----
+                if (!viewOnly) {
                 Text("Part to keep", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 8.dp))
                 RangeSlider(
                     value = range,
@@ -244,6 +247,7 @@ fun PreviewScreen(
                         onClick = { onDone(Trim(range.start.toLong(), range.endInclusive.toLong())) },
                         modifier = Modifier.weight(1f),
                     ) { Text("Use this part") }
+                }
                 }
             }
         }

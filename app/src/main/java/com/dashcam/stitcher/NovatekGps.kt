@@ -22,8 +22,10 @@ import kotlin.math.abs
 // loose and a later layout can match a block that really belongs to an earlier one. Layouts we
 // recognise but don't decode (5-14, 18-20) are skipped, never mis-read as a later layout.
 //
-// We only need the time of day, the fix status, the speed and the heading, so lat/lon (with all their
-// per-vendor scaling quirks) are never decoded.
+// Each fix carries the time of day, speed, heading and position. Positions follow ExifTool's per-layout
+// rules: most layouts store NMEA-style DDMM.MMMM numbers (converted like ExifTool's ConvertLatLon, i.e.
+// degrees = int(v/100) truncated toward zero, plus the rest / 60), signed by the N/S and E/W bytes;
+// a few store decimal degrees. Out-of-range or non-finite positions become NaN.
 
 private const val FREEGPS_KNOT_MPS = 0.514444
 private const val FREEGPS_KMH_MPS = 1 / 3.6
@@ -199,8 +201,8 @@ private fun decodeBlocks(src: GpsSource, index: List<Pair<Long, Long>>): Decoded
         val fix = decodeFreeGpsBlock(block) ?: continue
         // Without a new fix, the camera may repeat the last one (mapillary_tools).
         val last = fixes.lastOrNull()
-        if (last != null && last.utcMs == fix.utcMs && last.mps == fix.mps &&
-            (last.course == fix.course || (last.course.isNaN() && fix.course.isNaN()))
+        if (last != null && last.utcMs == fix.utcMs && last.mps == fix.mps && sameD(last.course, fix.course) &&
+            sameD(last.lat, fix.lat) && sameD(last.lon, fix.lon)
         ) continue
         fixes += fix
     }
@@ -218,6 +220,8 @@ private val TYPE2_RMC = Regex("""\$[A-Z]{2}RMC,[^\r\n\u0000]*""")
 private val TYPE3 = Regex("""^(.{37}|.{85})\x00\x00\x00A([NS])([EW])\x00""", DOTALL)
 private val TYPE3_BASE64 = Regex("""^[A-Za-z0-9+/]{8,20}={0,2}\x00*$""")
 private val TYPE3_DECIMAL = Regex("""^\d{1,5}\.\d+\x00*$""")
+private val TYPE4_LAT = Regex("""^\d{1,4}\.\d+$""")
+private val TYPE4_LON = Regex("""^\d{1,5}\.\d+$""")
 private val TYPE5 = Regex("""^(.{16}|.{48}|.{80}|.{116})LIGOGPSINFO\x00""", DOTALL)
 private val TYPE6 = Regex("""^.{60}A\x00{3}.{4}[NS]\x00{3}.{4}[EW]\x00{3}""", DOTALL)
 private val TYPE7 = Regex("""^.{60}4W`b\]S<""", DOTALL)
@@ -227,10 +231,14 @@ private val TYPE10 = Regex("""^.{64}A[NS][EW]\x00""", DOTALL)
 private val TYPE12 = Regex("""^.{60}A\x00.{10}[NS]\x00.{14}[EW]\x00""", DOTALL)
 private val TYPE13 = Regex("""^.{16}A[NS][EW]\x00""", DOTALL)
 private val TYPE14 = Regex("""^.{20}[\x00-\x18][\x00-\x3b]{2}[\x00-\x09]A[NS][EW]""", DOTALL)
-private val TYPE15 = Regex("""^.{28}A.{11}[NS].{15}[EW]""", DOTALL)
+private val TYPE15 = Regex("""^.{28}A.{11}([NS]).{15}([EW])""", DOTALL)
 private val TYPE16_17 = Regex("""^.{72}A[NS][EW]\x00""", DOTALL)
 private val TYPE18 = Regex("""^.{23}\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} [N|S]""", DOTALL)
 private val TYPE19 = Regex("""^[^\n]{30}A[^\n]{20}VV""") // no /s in ExifTool: '.' excludes only \n
+
+/** E-ACE "luckychip" keys tried by ExifTool: the first, then the second with '#' = 'a', 'b', ... */
+private val LUCKY_KEYS: List<String> =
+    listOf("luckychip gps") + ('a' until 'a' + 19).map { "customer ## gps".replace('#', it) }
 
 /** One block → a valid fix, or null (no fix, unsupported layout, implausible values). */
 private fun decodeFreeGpsBlock(b: ByteArray): NmeaFix? {
@@ -239,6 +247,7 @@ private fun decodeFreeGpsBlock(b: ByteArray): NmeaFix? {
 
     // GPSType 1 - XOR-0xAA encrypted text. Azdome GS63H, EEEkit (mapillary_tools decodes it natively).
     // No status byte: a block counts as a fix when the lat/lon digits are present.
+    // Position: 8 digits lat, 9 digits lon, each DDMM.MMMM × 1e4, with N/S and E/W letters.
     if (b.size >= 26 && (0 until 8).all { b[18 + it] == TYPE1_KEY[it] }) {
         val n = minOf(b.size - 18, 0x101)
         val dec = String(ByteArray(n) { (b[18 + it].toInt() xor 0xAA).toByte() }, Charsets.ISO_8859_1)
@@ -247,21 +256,28 @@ private fun decodeFreeGpsBlock(b: ByteArray): NmeaFix? {
         val kmh = g[12].takeIf { it.isNotEmpty() }?.toDoubleOrNull()          // Azdome: 8 digits, km/h
             ?: TYPE1_EEEKIT_SPEED.find(dec)?.groupValues?.get(2)?.toDoubleOrNull() // EEEkit: 3 digits, km/h
             ?: return null
+        val lat = ddmm(g[9].toDouble() / 1e4, g[8], 'S')
+        val lon = ddmm(g[11].toDouble() / 1e4, g[10], 'W')
         // Groups: 1-6 = YYYY MM DD hh mm ss (UTC, as ExifTool reads it).
-        return makeFix(g[4].toInt(), g[5].toInt(), g[6].toInt(), g[2].toInt(), kmh * FREEGPS_KMH_MPS, Double.NaN)
+        return makeFix(g[4].toInt(), g[5].toInt(), g[6].toInt(), g[2].toInt(), kmh * FREEGPS_KMH_MPS, Double.NaN, lat, lon)
     }
 
-    // GPSType 2 - an NMEA RMC sentence inside the block. Nextbase 512GW. Reuses the app's NMEA parser.
+    // GPSType 2 - an NMEA RMC sentence inside the block. Nextbase 512GW. Reuses the app's NMEA parser,
+    // which also decodes the DDMM.MMMM position.
     if (TYPE2.containsMatchIn(s)) {
         val rmc = TYPE2_RMC.find(s)?.value ?: return null
         val fix = parseNmea(sequenceOf(rmc)).rmc.firstOrNull() ?: return null
-        return fix.takeIf { it.mps in 0.0..FREEGPS_MAX_MPS }
+        if (fix.mps !in 0.0..FREEGPS_MAX_MPS) return null
+        val (lat, lon) = checkedPosition(fix.lat, fix.lon)
+        return fix.copy(lat = lat, lon = lon)
     }
 
     // GPSType 3 / 4 - int32 LE h,m,s,Y-2000,M,D at 16; "A" N/S E/W at 0x28.
     TYPE3.find(s)?.let { m ->
         // Kenwood DRV-A510W has a 48-byte longer header; everything else is the same.
         val d = if (m.groupValues[1].length == 85) b.copyOfRange(48, b.size) else b
+        val latRef = m.groupValues[2]
+        val lonRef = m.groupValues[3]
         val dl = ByteBuffer.wrap(d).order(ByteOrder.LITTLE_ENDIAN)
         if (d.size < 0x3C) return null
         val hr = dl.getInt(16); val min = dl.getInt(20); val sec = dl.getInt(24)
@@ -272,12 +288,35 @@ private fun decodeFreeGpsBlock(b: ByteArray): NmeaFix? {
             // Kenwood sometimes stores the absolute year with LOCAL time; ExifTool converts with the
             // PC's time zone and mapillary_tools gives up. We can't know the zone, so drop those.
             if (yr >= 2000) return null
-            return makeFix(hr, min, sec, mon, dl.getFloat(0x34) * FREEGPS_KNOT_MPS, dl.getFloat(0x38).toDouble())
+            val lat = ddmm(dl.getFloat(0x2C).toDouble(), latRef, 'S')
+            val lon = ddmm(dl.getFloat(0x30).toDouble(), lonRef, 'W')
+            return makeFix(hr, min, sec, mon, dl.getFloat(0x34) * FREEGPS_KNOT_MPS, dl.getFloat(0x38).toDouble(), lat, lon)
         }
-        // GPSType 4 - lat/lon as (possibly encrypted) strings; float32 speed (knots), track at 0x54/0x58.
-        // E-ACE B44.
+        // GPSType 4 - E-ACE B44: lat/lon as 20-byte DDMM.MMMM strings at 0x2C/0x40, either plain decimal
+        // or base64 of the text encrypted with a "luckychip" RC4 key; float32 speed (knots), track at
+        // 0x54/0x58.
         if (d.size < 0x5C) return null
-        return makeFix(hr, min, sec, mon, dl.getFloat(0x54) * FREEGPS_KNOT_MPS, dl.getFloat(0x58).toDouble())
+        var lat = Double.NaN
+        var lon = Double.NaN
+        val lt = String(d, 0x2C, 20, Charsets.ISO_8859_1).trimEnd('\u0000')
+        val ln = String(d, 0x40, 20, Charsets.ISO_8859_1).trimEnd('\u0000')
+        if (TYPE3_DECIMAL.matches(lt) && TYPE3_DECIMAL.matches(ln)) {
+            lat = ddmm(lt.toDouble(), latRef, 'S')
+            lon = ddmm(ln.toDouble(), lonRef, 'W')
+        } else {
+            val ltRaw = decodeBase64(lt)
+            val lnRaw = decodeBase64(ln)
+            if (ltRaw != null && lnRaw != null) for (key in LUCKY_KEYS) {
+                val a = decryptLucky(ltRaw, key)
+                if (!TYPE4_LAT.matches(a)) continue
+                val o = decryptLucky(lnRaw, key)
+                if (!TYPE4_LON.matches(o)) continue
+                lat = ddmm(a.toDouble(), latRef, 'S')
+                lon = ddmm(o.toDouble(), lonRef, 'W')
+                break
+            }
+        }
+        return makeFix(hr, min, sec, mon, dl.getFloat(0x54) * FREEGPS_KNOT_MPS, dl.getFloat(0x58).toDouble(), lat, lon)
     }
 
     // GPSType 5-14: other vendors' layouts (iiway, Akaso, Nextbase binary, ATC, ...). Recognised so they
@@ -293,29 +332,47 @@ private fun decodeFreeGpsBlock(b: ByteArray): NmeaFix? {
     if (TYPE13.containsMatchIn(s)) return null
     if (TYPE14.containsMatchIn(s)) return null
 
-    // GPSType 15 - int32 h,m,s at 16, "A" at 28, float64 lat/lon/speed (knots)/track at 32/48/64/72,
-    // int32 Y,M,D at 80. Vantrue N4, Rove R2-4K Pro (mapillary_tools decodes it natively).
-    if (TYPE15.containsMatchIn(s)) {
+    // GPSType 15 - int32 h,m,s at 16, "A" at 28, float64 lat (DDMM.MMMM, abs) at 32 with N/S at 40,
+    // lon at 48 with E/W at 56, speed (knots) 64, track 72, int32 Y,M,D at 80.
+    // Vantrue N4, Rove R2-4K Pro (mapillary_tools decodes it natively).
+    TYPE15.find(s)?.let { m ->
         if (b.size < 92) return null
+        val lat = ddmm(abs(le.getDouble(32)), m.groupValues[1], 'S')
+        val lon = ddmm(abs(le.getDouble(48)), m.groupValues[2], 'W')
         return makeFix(le.getInt(16), le.getInt(20), le.getInt(24), le.getInt(84),
-            le.getDouble(64) * FREEGPS_KNOT_MPS, le.getDouble(72))
+            le.getDouble(64) * FREEGPS_KNOT_MPS, le.getDouble(72), lat, lon)
     }
 
-    // GPSType 16 / 17 - the Type 3 record 32 bytes later: int32 h,m,s,Y,M,D at 0x30, "A" at 0x48,
-    // lat/lon/speed/track at 0x4C..0x58. VIOFO A119S (older A119 firmware), Rexing V1-4K, Transcend.
+    // GPSType 16 / 17 - the Type 3 record 32 bytes later: int32 h,m,s,Y,M,D at 0x30, "A" N/S E/W at
+    // 0x48, lat/lon/speed/track at 0x4C..0x58. VIOFO A119S (older A119 firmware), Rexing V1-4K, Transcend.
     if (TYPE16_17.containsMatchIn(s)) {
         if (b.size < 0x5C) return null
         val hr = le.getInt(0x30); val min = le.getInt(0x34); val sec = le.getInt(0x38); val mon = le.getInt(0x40)
+        val latRef = (b[0x49].toInt() and 0xFF).toChar().toString()
+        val lonRef = (b[0x4A].toInt() and 0xFF).toChar().toString()
         if (s.substring(16, 19) == "IQS") {
-            // 16: IQS variant - int32 speed in m/s × 100, no track.
-            return makeFix(hr, min, sec, mon, le.getInt(0x54) / 100.0, Double.NaN)
+            // 16: IQS variant - int32 lat/lon in decimal degrees × 1e7 (abs), speed in m/s × 100, no track.
+            val lat = signed(abs(le.getInt(0x4C) / 1e7), latRef, 'S')
+            val lon = signed(abs(le.getInt(0x50) / 1e7), lonRef, 'W')
+            return makeFix(hr, min, sec, mon, le.getInt(0x54) / 100.0, Double.NaN, lat, lon)
         }
-        val lat = le.getFloat(0x4C); val lon = le.getFloat(0x50)
+        var lat = le.getFloat(0x4C).toDouble()
+        var lon = le.getFloat(0x50).toDouble()
         val speed = le.getFloat(0x54).toDouble()
         // 17c: Transcend Drive Body Camera 70 stores decimal degrees and km/h (ExifTool's test).
-        val kmh = le.getInt(0) == 0x400000 && abs(lat) <= 90 && abs(lon) <= 180
-        val mps = if (kmh) speed * FREEGPS_KMH_MPS else speed * FREEGPS_KNOT_MPS
-        return makeFix(hr, min, sec, mon, mps, le.getFloat(0x58).toDouble())
+        // (17b, Rexing V1-4K, scales lat/lon; ExifTool recognises it by a KodakVersion tag we don't read,
+        // so a Rexing position would come out wrong. Its speed is fine.)
+        val decimal = le.getInt(0) == 0x400000 && abs(lat) <= 90 && abs(lon) <= 180
+        val mps = if (decimal) speed * FREEGPS_KMH_MPS else speed * FREEGPS_KNOT_MPS
+        if (b.size >= 0xB0) {
+            // Transcend Driver Pro 230 also stores lat/lon as float64 at 0x70/0x80: use those if they agree.
+            val lat2 = le.getDouble(0x70)
+            val lon2 = le.getDouble(0x80)
+            if (abs(lat2 - lat) < 0.001 && abs(lon2 - lon) < 0.001) { lat = lat2; lon = lon2 }
+        }
+        val latDeg = if (decimal) signed(lat, latRef, 'S') else ddmm(lat, latRef, 'S')
+        val lonDeg = if (decimal) signed(lon, lonRef, 'W') else ddmm(lon, lonRef, 'W')
+        return makeFix(hr, min, sec, mon, mps, le.getFloat(0x58).toDouble(), latDeg, lonDeg)
     }
 
     // GPSType 18, 19, 20 (other text / Nextbase records): not decoded.
@@ -332,8 +389,53 @@ private fun isType3Binary(d: ByteArray): Boolean {
     return !base64 && !decimal
 }
 
+/** DDMM.MMMM → signed decimal degrees, as ExifTool's ConvertLatLon (int() truncates toward zero). */
+private fun ddmm(v: Double, ref: String, neg: Char): Double {
+    if (!v.isFinite()) return Double.NaN
+    val deg = (v / 100).toLong().toDouble()
+    return signed(deg + (v - deg * 100) / 60, ref, neg)
+}
+
+private fun signed(v: Double, ref: String, neg: Char): Double = if (ref.firstOrNull() == neg) -v else v
+
+private fun sameD(a: Double, b: Double): Boolean = a == b || (a.isNaN() && b.isNaN())
+
+/** Both NaN unless both are finite and in range. */
+private fun checkedPosition(lat: Double, lon: Double): Pair<Double, Double> =
+    if (lat.isFinite() && lon.isFinite() && abs(lat) <= 90 && abs(lon) <= 180) lat to lon
+    else Double.NaN to Double.NaN
+
+private fun decodeBase64(text: String): ByteArray? = try {
+    java.util.Base64.getDecoder().decode(text)
+} catch (e: IllegalArgumentException) {
+    null
+}
+
+/** ExifTool's DecryptLucky: RC4 with the given key. */
+private fun decryptLucky(data: ByteArray, key: String): String {
+    val enc = IntArray(256) { it }
+    var j = 0
+    for (i in 0 until 256) {
+        j = (j + enc[i] + key[i % key.length].code) and 0xFF
+        val t = enc[i]; enc[i] = enc[j]; enc[j] = t
+    }
+    j = 0
+    var k = 0
+    val out = ByteArray(data.size)
+    for (i in data.indices) {
+        j = (j + 1) and 0xFF
+        k = (k + enc[j]) and 0xFF
+        val t = enc[j]; enc[j] = enc[k]; enc[k] = t
+        out[i] = (data[i].toInt() xor enc[(enc[j] + enc[k]) and 0xFF]).toByte()
+    }
+    return String(out, Charsets.ISO_8859_1)
+}
+
 /** Validates and builds a fix (ExifTool drops blocks with a month outside 1..12). */
-private fun makeFix(hr: Int, min: Int, sec: Int, mon: Int, mps: Double, course: Double): NmeaFix? {
+private fun makeFix(
+    hr: Int, min: Int, sec: Int, mon: Int, mps: Double, course: Double,
+    lat: Double = Double.NaN, lon: Double = Double.NaN,
+): NmeaFix? {
     if (hr !in 0..23 || min !in 0..59 || sec !in 0..59 || mon !in 1..12) return null
     if (!mps.isFinite() || mps < 0 || mps > FREEGPS_MAX_MPS) return null
     val c = when {
@@ -342,37 +444,39 @@ private fun makeFix(hr: Int, min: Int, sec: Int, mon: Int, mps: Double, course: 
         course in 0.0..360.0 -> course
         else -> Double.NaN
     }
-    return NmeaFix(hr * 3_600_000L + min * 60_000L + sec * 1000L, mps, c)
+    val (la, lo) = checkedPosition(lat, lon)
+    return NmeaFix(hr * 3_600_000L + min * 60_000L + sec * 1000L, mps, c, la, lo)
 }
 
 // ---- Self-test ------------------------------------------------------------------------------------
 
 /** Builds a synthetic freeGPS block, parses it back and checks the values; null if OK, else a description. */
 internal fun selfTestFreeGps(): String? {
+    // All positions here are made up.
     fun block(size: Int = 0x100, fill: (ByteBuffer) -> Unit): ByteArray {
-        val bb = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
-        bb.order(ByteOrder.BIG_ENDIAN).putInt(0, size)
+        val bb = ByteBuffer.allocate(size).order(ByteOrder.BIG_ENDIAN)
+        bb.putInt(0, size)
         FREEGPS_SIG.forEachIndexed { i, c -> bb.put(4 + i, c) }
         bb.order(ByteOrder.LITTLE_ENDIAN)
         fill(bb)
         return bb.array()
     }
     fun ascii(bb: ByteBuffer, at: Int, text: String) = text.forEachIndexed { i, c -> bb.put(at + i, c.code.toByte()) }
-    // VIOFO A129/A139 (GPSType 3).
+    // VIOFO A129/A139 (GPSType 3): 4807.5 N, 01131.25 E.
     fun type3(h: Int, m: Int, sec: Int, status: Char, knots: Float, track: Float, year: Int = 26) = block { bb ->
         listOf(h, m, sec, year, 12, 27).forEachIndexed { i, v -> bb.putInt(16 + i * 4, v) }
-        ascii(bb, 0x28, "${status}NW")
-        bb.putFloat(0x2C, 5130.0f); bb.putFloat(0x30, 10.0f); bb.putFloat(0x34, knots); bb.putFloat(0x38, track)
+        ascii(bb, 0x28, "${status}NE")
+        bb.putFloat(0x2C, 4807.5f); bb.putFloat(0x30, 1131.25f); bb.putFloat(0x34, knots); bb.putFloat(0x38, track)
     }
-    // Vantrue N4 / Rove (GPSType 15).
+    // Vantrue N4 / Rove (GPSType 15): 4721.35 N, 00830.8 W.
     val type15 = block { bb ->
         listOf(13, 22, 30).forEachIndexed { i, v -> bb.putInt(16 + i * 4, v) }
         ascii(bb, 28, "A"); bb.putDouble(32, 4721.35); ascii(bb, 40, "N")
-        bb.putDouble(48, 830.8); ascii(bb, 56, "E")
+        bb.putDouble(48, 830.8); ascii(bb, 56, "W")
         bb.putDouble(64, 22.519); bb.putDouble(72, 199.88)
         listOf(22, 12, 14).forEachIndexed { i, v -> bb.putInt(80 + i * 4, v) }
     }
-    // Azdome GS63H (GPSType 1): text XOR 0xAA from byte 18, speed 7 km/h.
+    // Azdome GS63H (GPSType 1): text XOR 0xAA from byte 18, speed 7 km/h, 4046.4350 N 00704.0308 W.
     val type1 = block { bb ->
         bb.put(12, 5); bb.put(13, 1); bb.put(16, 1); bb.put(17, 3)
         val plain = "\u0000\u0000XKZD\u00fe\u00fe20180924224928\u000c5567GP   \u0000\u0000\u0000\u0000\u0000\u0003" +
@@ -380,12 +484,44 @@ internal fun selfTestFreeGps(): String? {
         val bytes = plain.toByteArray(Charsets.ISO_8859_1)
         for (i in 0 until 0x100 - 18) bb.put(18 + i, ((if (i < bytes.size) bytes[i].toInt() else 0) xor 0xAA).toByte())
     }
-    // VIOFO A119S (GPSType 17).
+    // VIOFO A119S (GPSType 17): 3352.5 S, 15112.5 E.
     val type17 = block { bb ->
         listOf(16, 45, 20, 17, 12, 31).forEachIndexed { i, v -> bb.putInt(0x30 + i * 4, v) }
-        ascii(bb, 0x48, "ANE")
-        bb.putFloat(0x4C, 5130.0f); bb.putFloat(0x50, 10.0f); bb.putFloat(0x54, 7.52f); bb.putFloat(0x58, 330.7f)
+        ascii(bb, 0x48, "ASE")
+        bb.putFloat(0x4C, 3352.5f); bb.putFloat(0x50, 15112.5f); bb.putFloat(0x54, 7.52f); bb.putFloat(0x58, 330.7f)
     }
+    // Transcend (GPSType 17c): decimal degrees, km/h, plus more precise float64 copies at 0x70/0x80.
+    val type17c = block(0x4000) { bb ->
+        listOf(16, 45, 21, 2025, 5, 16).forEachIndexed { i, v -> bb.putInt(0x30 + i * 4, v) }
+        ascii(bb, 0x48, "ASE")
+        bb.putFloat(0x4C, 33.875f); bb.putFloat(0x50, 151.208f); bb.putFloat(0x54, 50f); bb.putFloat(0x58, 10f)
+        bb.putDouble(0x70, 33.87512345); bb.putDouble(0x80, 151.2081234)
+    }
+    // IQS (GPSType 16): decimal degrees × 1e7, speed m/s × 100.
+    val type16 = block { bb ->
+        ascii(bb, 16, "IQS_A7_20150417")
+        listOf(16, 45, 22, 17, 3, 29).forEachIndexed { i, v -> bb.putInt(0x30 + i * 4, v) }
+        ascii(bb, 0x48, "ANW")
+        bb.putInt(0x4C, 481_234_567); bb.putInt(0x50, 115_000_000); bb.putInt(0x54, 1234)
+    }
+    // Nextbase 512GW (GPSType 2): RMC text, 4807.5 N, 01131.25 E, 10 knots.
+    val type2 = block(0x200) { bb -> // (the mdat scan, like ExifTool, expects sizes that are multiples of 256)
+        ascii(bb, 0x34, "20181229100959")
+        val body = "GPRMC,100959.000,A,4807.5000,N,01131.2500,E,10.0,45.0,291218,,,A"
+        val sum = body.fold(0) { a, c -> a xor c.code }
+        ascii(bb, 0x51, "$" + body + "*" + "%02X".format(sum) + "\r\n")
+    }
+    // E-ACE B44 (GPSType 4): plain decimal strings, then base64 of RC4-encrypted strings.
+    fun type4(sec: Int, lat: String, lon: String) = block { bb ->
+        listOf(8, 34, sec, 24, 8, 16).forEachIndexed { i, v -> bb.putInt(16 + i * 4, v) }
+        ascii(bb, 0x28, "ANE"); ascii(bb, 0x2C, lat); ascii(bb, 0x40, lon)
+        bb.putFloat(0x54, 21.5f); bb.putFloat(0x58, 156.2f)
+    }
+    fun lucky(text: String, key: String) = java.util.Base64.getEncoder()
+        .encodeToString(decryptLucky(text.toByteArray(Charsets.ISO_8859_1), key).toByteArray(Charsets.ISO_8859_1))
+    val type4plain = type4(1, "5130.1234", "00010.5000")
+    val type4enc = type4(2, lucky("5130.1234", "customer cc gps"), lucky("00010.5000", "customer cc gps"))
+
     val blocks = listOf(
         type3(12, 34, 55, 'V', 0f, 0f),           // no fix yet: skipped
         type3(12, 34, 56, 'A', 20f, 123.5f),
@@ -393,14 +529,20 @@ internal fun selfTestFreeGps(): String? {
         type3(12, 34, 57, 'A', 200f, 0f),         // 103 m/s: implausible, skipped
         type3(12, 34, 58, 'A', 10f, -90f, 2026),  // Kenwood local time: skipped
         type3(12, 34, 59, 'A', 0f, 0f),           // standing still: kept
-        type15, type1, type17,
+        type15, type1, type17, type17c, type16, type2, type4plain, type4enc,
     )
+    fun t(h: Int, m: Int, sec: Int) = (h * 3600 + m * 60 + sec) * 1000L
     val want = listOf(
-        NmeaFix((12 * 3600 + 34 * 60 + 56) * 1000L, 20 * FREEGPS_KNOT_MPS, 123.5),
-        NmeaFix((12 * 3600 + 34 * 60 + 59) * 1000L, 0.0, 0.0),
-        NmeaFix((13 * 3600 + 22 * 60 + 30) * 1000L, 22.519 * FREEGPS_KNOT_MPS, 199.88),
-        NmeaFix((22 * 3600 + 49 * 60 + 28) * 1000L, 7 / 3.6, Double.NaN),
-        NmeaFix((16 * 3600 + 45 * 60 + 20) * 1000L, 7.52 * FREEGPS_KNOT_MPS, 330.7),
+        NmeaFix(t(12, 34, 56), 20 * FREEGPS_KNOT_MPS, 123.5, 48.125, 11 + 31.25 / 60),
+        NmeaFix(t(12, 34, 59), 0.0, 0.0, 48.125, 11 + 31.25 / 60),
+        NmeaFix(t(13, 22, 30), 22.519 * FREEGPS_KNOT_MPS, 199.88, 47 + 21.35 / 60, -(8 + 30.8 / 60)),
+        NmeaFix(t(22, 49, 28), 7 / 3.6, Double.NaN, 40 + 46.435 / 60, -(7 + 4.0308 / 60)),
+        NmeaFix(t(16, 45, 20), 7.52 * FREEGPS_KNOT_MPS, 330.7, -(33 + 52.5 / 60), 151 + 12.5 / 60),
+        NmeaFix(t(16, 45, 21), 50 / 3.6, 10.0, -33.87512345, 151.2081234),
+        NmeaFix(t(16, 45, 22), 12.34, Double.NaN, 48.1234567, -11.5),
+        NmeaFix(t(10, 9, 59), 10 * 0.514444, 45.0, 48.125, 11 + 31.25 / 60),
+        NmeaFix(t(8, 34, 1), 21.5 * FREEGPS_KNOT_MPS, 156.2, 51 + 30.1234 / 60, 10.5 / 60),
+        NmeaFix(t(8, 34, 2), 21.5 * FREEGPS_KNOT_MPS, 156.2, 51 + 30.1234 / 60, 10.5 / 60),
     )
 
     fun box(type: String, payload: ByteArray): ByteArray {
@@ -408,11 +550,13 @@ internal fun selfTestFreeGps(): String? {
         bb.putInt(8 + payload.size); bb.put(type.toByteArray(Charsets.ISO_8859_1)); bb.put(payload)
         return bb.array()
     }
+    fun close(a: Double, b: Double, tol: Double) = if (b.isNaN()) a.isNaN() else abs(a - b) < tol
     fun same(got: List<NmeaFix>): String? {
         if (got.size != want.size) return "got ${got.size} fixes, want ${want.size}: $got"
         for ((g, w) in got.zip(want)) {
-            val courseOk = if (w.course.isNaN()) g.course.isNaN() else abs(g.course - w.course) < 0.01
-            if (g.utcMs != w.utcMs || abs(g.mps - w.mps) > 1e-4 || !courseOk) return "got $g, want $w"
+            if (g.utcMs != w.utcMs || abs(g.mps - w.mps) > 1e-4 || !close(g.course, w.course, 0.01) ||
+                !close(g.lat, w.lat, 1e-6) || !close(g.lon, w.lon, 1e-6)
+            ) return "got $g, want $w"
         }
         return null
     }

@@ -13,8 +13,19 @@ enum class SpeedUnit(val label: String, val perMps: Double) {
 }
 
 /** One GPS speed reading; [tMs] is milliseconds from the trip's start. */
-/** One GPS speed reading. [course] is the heading in degrees (NaN when unknown). */
-data class SpeedSample(val tMs: Long, val mps: Double, val course: Double = Double.NaN)
+/**
+ * One GPS reading. [course] is the heading in degrees; [lat]/[lon] the position in decimal degrees
+ * (north/east positive). Each is NaN when unknown. Positions are only used to draw the minimap.
+ */
+data class SpeedSample(
+    val tMs: Long,
+    val mps: Double,
+    val course: Double = Double.NaN,
+    val lat: Double = Double.NaN,
+    val lon: Double = Double.NaN,
+) {
+    val hasPosition: Boolean get() = !lat.isNaN() && !lon.isNaN()
+}
 
 enum class EventKind(val label: String) {
     HARSH_BRAKING("Harsh braking"),
@@ -228,7 +239,13 @@ private fun robustMax(samples: List<SpeedSample>): Double {
 // $GPGSV, $GSENS (accelerometer, ignored), $JK... (ignored). No fix = "$GPRMC,,V,,,,,,,,,,N*53".
 
 /** A speed fix from one NMEA sentence. [utcMs] is milliseconds of the UTC day (or a 1 Hz index if no time). */
-internal data class NmeaFix(val utcMs: Long, val mps: Double, val course: Double = Double.NaN)
+internal data class NmeaFix(
+    val utcMs: Long,
+    val mps: Double,
+    val course: Double = Double.NaN,
+    val lat: Double = Double.NaN,   // decimal degrees, north positive; NaN if unknown
+    val lon: Double = Double.NaN,   // decimal degrees, east positive; NaN if unknown
+)
 
 /** Fixes from one log file: RMC is preferred; VTG is the fallback when a log has no valid RMC. */
 internal class NmeaParse(val rmc: List<NmeaFix>, val vtg: List<NmeaFix>)
@@ -263,7 +280,9 @@ internal fun parseNmea(lines: Sequence<String>): NmeaParse {
                     val mps = knots * KNOT_MPS
                     if (mps < 0 || mps > MAX_PLAUSIBLE_MPS) continue
                     val course = fields.getOrNull(8)?.trim()?.toDoubleOrNull()?.takeIf { it in 0.0..360.0 } ?: Double.NaN
-                    rmc += NmeaFix(time, mps, course)
+                    val lat = nmeaDegrees(fields.getOrNull(3), fields.getOrNull(4), "N", "S", 90.0)
+                    val lon = nmeaDegrees(fields.getOrNull(5), fields.getOrNull(6), "E", "W", 180.0)
+                    rmc += NmeaFix(time, mps, course, lat, lon)
                 }
                 "GGA", "GLL", "ZDA" -> {
                     // Only used to time VTG sentences, which carry no time of their own.
@@ -305,6 +324,15 @@ private fun sentenceFields(chunk: String): List<String>? {
     return fields
 }
 
+/** NMEA "ddmm.mmmm" / "dddmm.mmmm" plus hemisphere → decimal degrees, or NaN. */
+internal fun nmeaDegrees(value: String?, hemi: String?, pos: String, neg: String, max: Double): Double {
+    val v = value?.trim()?.toDoubleOrNull() ?: return Double.NaN
+    val deg = kotlin.math.floor(v / 100)
+    val d = deg + (v - deg * 100) / 60.0
+    if (d > max) return Double.NaN
+    return when (hemi?.trim()?.uppercase()) { pos -> d; neg -> -d; else -> Double.NaN }
+}
+
 /** "hhmmss" or "hhmmss.sss" → ms of day, or null. */
 private fun parseUtcMs(field: String): Long? {
     val f = field.trim()
@@ -332,7 +360,7 @@ internal fun fixesToSamples(fixes: List<NmeaFix>, offsetMs: Long): List<SpeedSam
     return rel.asSequence()
         .map { (d, f) -> d - min to f }
         .filter { it.first in 0..MAX_CLIP_LOG_MS }
-        .map { (d, f) -> SpeedSample(offsetMs + d, f.mps, f.course) }
+        .map { (d, f) -> SpeedSample(offsetMs + d, f.mps, f.course, f.lat, f.lon) }
         .sortedBy { it.tMs }
         .toList()
 }

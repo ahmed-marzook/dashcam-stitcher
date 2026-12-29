@@ -83,14 +83,33 @@ data class ExportRequest(
     val marks: DrivingMarks? = null,                // speed + braking/acceleration marks
     val marksOnSingle: Boolean = false,
     val mainLabel: String = "Front",     // what the dashcam's cameras are called, for file names
-    val secondLabel: String = "Interior",             // also mark front/interior-only videos (slower)
+    val secondLabel: String = "Interior",
+    val map: MapOptions? = null,         // a minimap in the combined video
+    val mirrorMain: Boolean = false,     // flip left-right (rear cameras often record a mirror image)
+    val mirrorSecond: Boolean = false,
+    val driver: Driver? = null,          // who drove, stored in the video with the driving data
+    val speed: TripSpeed? = null,        // stored in the video so it can be opened in the app elsewhere
+)
+
+/**
+ * The minimap in the combined video. With [withCamera] false the map takes the second camera's place;
+ * with it true the map is a small box over the main picture.
+ */
+data class MapOptions(
+    val speed: TripSpeed,
+    val unit: SpeedUnit,
+    val withCamera: Boolean,
+    val tiles: Boolean,          // OpenStreetMap street map behind the route (needs internet)
+    val hideEndsMeters: Int,     // privacy: don't show the first and last part of the route
 )
 
 /** Builds Media3 compositions for each output type. */
 @OptIn(UnstableApi::class)
 object Compositions {
 
-    private fun item(uri: Uri, startMs: Long = 0, endMs: Long? = null, removeAudio: Boolean = false): EditedMediaItem {
+    private val MIRROR: Effect = androidx.media3.effect.ScaleAndRotateTransformation.Builder().setScale(-1f, 1f).build()
+
+    private fun item(uri: Uri, startMs: Long = 0, endMs: Long? = null, removeAudio: Boolean = false, mirror: Boolean = false): EditedMediaItem {
         val media = MediaItem.Builder().setUri(uri).apply {
             if (startMs > 0 || endMs != null) {
                 setClippingConfiguration(
@@ -101,7 +120,9 @@ object Compositions {
                 )
             }
         }.build()
-        return EditedMediaItem.Builder(media).setRemoveAudio(removeAudio).build()
+        return EditedMediaItem.Builder(media).setRemoveAudio(removeAudio)
+            .apply { if (mirror) setEffects(Effects(emptyList(), listOf(MIRROR))) }
+            .build()
     }
 
     /** Shrinks the finished picture to [height] pixels tall (keeping its shape), then adds [overlay]. */
@@ -125,24 +146,48 @@ object Compositions {
     }
 
     suspend fun durationMs(context: Context, uri: Uri): Long = withContext(Dispatchers.IO) { probe(context, uri).durationMs }
+    suspend fun sizeOf(context: Context, uri: Uri): Size? = withContext(Dispatchers.IO) { probe(context, uri).size }
+
+    /**
+     * The finished combined picture's size, so the minimap can be drawn at the right size up front.
+     * Mirrors [bothCameras] / [withBlank]: both pictures are the same shape here.
+     */
+    fun combinedSize(layout: Layout, cam: Size, smallHeight: Int?): Size {
+        val full = LayoutSettings(layout, cam, cam).outputSize
+        val h = smallHeight?.let { if (layout == Layout.SIDE_BY_SIDE) it / 2 else it } ?: full.height
+        return Size(((full.width.toLong() * h / full.height) / 2 * 2).toInt(), h)
+    }
+
+    /** A black still the size of the main camera, standing in for the second camera under a full-cell map. */
+    private fun blankImage(context: Context, size: Size): Uri {
+        val f = File(context.cacheDir, "blank_${size.width}x${size.height}.png")
+        if (!f.exists()) {
+            val b = android.graphics.Bitmap.createBitmap(size.width, size.height, android.graphics.Bitmap.Config.ARGB_8888)
+            b.eraseColor(android.graphics.Color.rgb(0x16, 0x1B, 0x24))
+            f.outputStream().use { b.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+            b.recycle()
+        }
+        return Uri.fromFile(f)
+    }
 
     /** Joins one camera's clips, without re-encoding when [transmux] is true. */
     fun singleCamera(
         uris: List<Uri>, transmux: Boolean, firstStartMs: Long, lastEndMs: Long?, smallHeight: Int?,
-        overlay: Effect? = null,
+        overlay: Effect? = null, mirror: Boolean = false,
     ): Composition {
         val items = uris.mapIndexed { i, uri ->
             item(
                 uri,
                 startMs = if (i == 0) firstStartMs else 0,
                 endMs = if (i == uris.lastIndex) lastEndMs else null,
+                mirror = mirror,
             )
         }
         val seq = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_AUDIO, C.TRACK_TYPE_VIDEO))
             .addItems(items)
             .build()
         return Composition.Builder(seq)
-            .setTransmuxVideo(transmux && smallHeight == null && overlay == null)
+            .setTransmuxVideo(transmux && smallHeight == null && overlay == null && !mirror)
             .setTransmuxAudio(transmux && smallHeight == null)
             .small(smallHeight, overlay)
             .build()
@@ -163,6 +208,8 @@ object Compositions {
         pipCorner: PipCorner = PipCorner.BOTTOM_RIGHT,
         pipSize: PipSize = PipSize.MEDIUM,
         overlay: Effect? = null,
+        mirrorFront: Boolean = false,
+        mirrorInterior: Boolean = false,
     ): Composition = withContext(Dispatchers.IO) {
         val frontItems = mutableListOf<EditedMediaItem>()
         val interiorItems = mutableListOf<EditedMediaItem>()
@@ -176,8 +223,8 @@ object Compositions {
             var end = minOf(f.durationMs, i.durationMs).takeIf { it > 0 }
             if (index == pairs.lastIndex && lastEndMs != null) end = end?.let { minOf(it, lastEndMs) } ?: lastEndMs
             val start = if (index == 0) firstStartMs else 0
-            frontItems += item(front, start, end)
-            interiorItems += item(interior, start, end, removeAudio = true)
+            frontItems += item(front, start, end, mirror = mirrorFront)
+            interiorItems += item(interior, start, end, removeAudio = true, mirror = mirrorInterior)
         }
         // Input 0 is drawn on top and sets the frame timing; input 1 is underneath.
         val interiorSeq = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_VIDEO))
@@ -199,6 +246,51 @@ object Compositions {
                     Layout.SIDE_BY_SIDE -> smallHeight / 2 // e.g. 1280 x 360
                     Layout.STACKED -> smallHeight          // e.g. 640 x 720
                 },
+                overlay,
+            )
+            .build()
+    }
+
+    /**
+     * The main camera beside (or above) an empty picture, for a minimap to be drawn into. Picture-in-picture
+     * needs no second picture: use [singleCamera] with the map overlay instead.
+     */
+    suspend fun withBlank(
+        context: Context,
+        uris: List<Uri>,
+        layout: Layout,
+        transmuxAudio: Boolean,
+        firstStartMs: Long,
+        lastEndMs: Long?,
+        smallHeight: Int?,
+        overlay: Effect?,
+        mirror: Boolean,
+    ): Composition = withContext(Dispatchers.IO) {
+        var size: Size? = null
+        var totalMs = 0L
+        val items = uris.mapIndexed { index, uri ->
+            val f = probe(context, uri)
+            if (size == null && f.size != null) size = f.size
+            var end = f.durationMs.takeIf { it > 0 } ?: 60_000L
+            if (index == uris.lastIndex && lastEndMs != null) end = minOf(end, lastEndMs)
+            val start = if (index == 0) firstStartMs else 0
+            totalMs += (end - start).coerceAtLeast(0)
+            item(uri, start, end, mirror = mirror)
+        }
+        val cam = size ?: Size(1920, 1080)
+        val blank = EditedMediaItem.Builder(
+            MediaItem.Builder().setUri(blankImage(context, cam)).setImageDurationMs(totalMs.coerceAtLeast(1)).build()
+        ).setFrameRate(30).build()
+        val blankSeq = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_VIDEO)).addItem(blank).build()
+        val mainSeq = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_AUDIO, C.TRACK_TYPE_VIDEO)).addItems(items).build()
+        // The camera is input 0 here so it sets the frame timing; the still is input 1.
+        val settings = LayoutSettings(layout, cam, cam, mainFirst = true)
+        Composition.Builder(mainSeq, blankSeq)
+            .setVideoCompositorSettings(settings)
+            .setTransmuxAudio(transmuxAudio && smallHeight == null)
+            .small(
+                if (smallHeight == null) settings.outputSize.height
+                else if (layout == Layout.SIDE_BY_SIDE) smallHeight / 2 else smallHeight,
                 overlay,
             )
             .build()
@@ -234,6 +326,7 @@ class LayoutSettings(
     private val interior: Size,
     private val pipCorner: PipCorner = PipCorner.BOTTOM_RIGHT,
     private val pipSize: PipSize = PipSize.MEDIUM,
+    private val mainFirst: Boolean = false,   // true: input 0 is the main camera, input 1 the second picture
 ) : VideoCompositorSettings {
 
     private fun even(v: Double) = (v / 2).roundToInt() * 2
@@ -306,7 +399,7 @@ class LayoutSettings(
     override fun getOutputSize(inputSizes: List<Size>): Size = output
 
     override fun getOverlaySettings(inputId: Int, presentationTimeUs: Long): OverlaySettings =
-        if (inputId == 0) interiorSettings else frontSettings
+        if ((inputId == 0) != mainFirst) interiorSettings else frontSettings
 }
 
 /** Copies a finished file into the phone's Movies/Dashcam folder so it shows in the gallery. */
